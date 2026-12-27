@@ -1,5 +1,7 @@
 # cat-cursor
 
+[介绍与试玩](https://neko-tail.wang/projects/cat-cursor/) · [仓库中的网页](pages/)
+
 [简体中文](README.md) · [日本語](README.ja.md) · [English](README.en.md)
 
 猫咪会跟着桌面光标走动，在你点击时伸爪拍向光标。支持 Linux Hyprland、macOS 和 Windows。透明置顶窗口保留系统光标，点击、拖动和滚轮操作继续交给原应用。

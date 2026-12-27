@@ -1,5 +1,7 @@
 # cat-cursor
 
+[紹介・デモ](https://neko-tail.wang/projects/cat-cursor/) · [ページのソース](pages/)
+
 [简体中文](README.md) · [日本語](README.ja.md) · [English](README.en.md)
 
 デスクトップのカーソルを猫が追いかけ、クリックすると前足でちょんとタッチします。Linux（Hyprland）、macOS、Windows に対応しています。猫を表示する透明なウィンドウは常に最前面にありますが、システムのカーソルはそのまま見えます。クリックやドラッグ、スクロールも背後のアプリに届きます。

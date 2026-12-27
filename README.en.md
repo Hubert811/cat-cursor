@@ -1,5 +1,7 @@
 # cat-cursor
 
+[Overview and demo](https://neko-tail.wang/projects/cat-cursor/) · [Page source](pages/)
+
 [简体中文](README.md) · [日本語](README.ja.md) · [English](README.en.md)
 
 A cat follows your pointer around the desktop and swats at it when you click. It runs on Linux with Hyprland, macOS, and Windows. The transparent overlay stays on top and keeps your system pointer visible. Clicks, drags, and scrolling pass through to the app underneath.
