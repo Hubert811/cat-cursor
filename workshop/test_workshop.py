@@ -514,6 +514,24 @@ class WorkshopTest(unittest.TestCase):
         self.assertEqual(feedback("delete", 1), 303)
         self.assertEqual(self.store.items()[0]["comments"], 0)
 
+    def test_public_sign_in_uses_neko_tail_in_all_languages(self):
+        self.put(package())
+        for lang, site, label in (
+            ("zh", "index", "登录猫尾"),
+            ("ja", "ja", "猫尾にログイン"),
+            ("en", "en", "Sign in to Neko Tail"),
+        ):
+            page = Path(__file__).parent / "site" / f"{site}.html"
+            self.assertIn(label, page.read_text())
+            self.assertNotIn("heron", page.read_text().lower())
+            for path in ("/", "/account", "/device", "/skins/example"):
+                with self.subTest(lang=lang, path=path):
+                    status, body = self.request(path=f"{path}?lang={lang}")
+                    self.assertEqual(status, 200)
+                    self.assertIn(f">{label}</a>".encode(), body)
+                    self.assertNotIn(b"heron", body.lower())
+                    self.assertIn(b"/workshop/auth/login?next=", body)
+
     def test_pages_in_three_languages(self):
         self.put(package())
         for lang, home in (("zh", "/"), ("en", "/en.html"), ("ja", "/ja.html")):

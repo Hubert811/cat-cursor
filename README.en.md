@@ -47,8 +47,8 @@ Anyone can browse and download skins in the [Workshop](https://cc.neko-tail.wang
 
 - **Install from the Workshop** by choosing **Workshop → Refresh Downloads**. Pick a skin marked ↓ and switch to it under **Skin**. CC can fetch updates from the original author for skins installed this way.
 - **Import a file** under **Skin → Import and Export → Open Import Folder**. Copy the `.ccskin` file there and choose **Install Skins from Folder**. Workshop updates leave local skins with the same ID intact.
-- **Rate or comment** on a skin’s page after signing in with [Heron](https://user.neko-tail.wang/). You can give it 1–5 stars, change your rating and delete your own comments.
-- **Publish a skin you made** via **Workshop → Sign In with Heron**. Only approve a request you started, and check that the eight characters in CC match the code in your browser. Select your skin and choose **Publish Current Skin**. Only the account that first published that ID can update it. To share a file privately, choose **Export Current Skin** without signing in.
+- **Rate or comment** on a skin’s page after signing in with your [Neko Tail account](https://user.neko-tail.wang/). You can give it 1–5 stars, change your rating and delete your own comments.
+- **Publish a skin you made** via **Workshop → Sign in to Neko Tail**. Only approve a request you started, and check that the eight characters in CC match the code in your browser. Select your skin and choose **Publish Current Skin**. Only the account that first published that ID can update it. To share a file privately, choose **Export Current Skin** without signing in.
 
 Network features require `curl`. If you used the private Workshop, sign in again. You can revoke desktop access on your [Workshop account page](https://cc.neko-tail.wang/workshop/account?lang=en).
 

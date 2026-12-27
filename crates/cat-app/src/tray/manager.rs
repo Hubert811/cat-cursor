@@ -395,9 +395,9 @@ impl Manager {
             self.add(
                 &menu,
                 l.text(
-                    "取消 Heron 登录",
-                    "Heron ログインをキャンセル",
-                    "Cancel Heron Sign-In",
+                    "取消登录猫尾",
+                    "猫尾へのログインをキャンセル",
+                    "Cancel Neko Tail sign-in",
                 ),
                 Action::Logout,
             );
@@ -414,22 +414,11 @@ impl Manager {
             }
             self.add(
                 &menu,
-                &format!(
-                    "{} · {name}",
-                    l.text(
-                        "退出 Heron 账号",
-                        "Heron からログアウト",
-                        "Sign Out of Heron"
-                    )
-                ),
+                &format!("{} · {name}", workshop::logout_label(l)),
                 Action::Logout,
             );
         } else {
-            self.add(
-                &menu,
-                l.text("用 Heron 登录…", "Heron でログイン…", "Sign In with Heron…"),
-                Action::Login,
-            );
+            self.add(&menu, workshop::login_label(l), Action::Login);
         }
         if !self.catalog.is_empty() {
             let _ = menu.append(&PredefinedMenuItem::separator());
@@ -523,7 +512,7 @@ impl Manager {
         if let Some(rx) = &self.job {
             match rx.try_recv() {
                 Ok(Ok(Done::Code(code))) => {
-                    self.notify(format!("Heron · {code}"), Notice::Pending);
+                    self.notify(workshop::verification_message(l, &code), Notice::Pending);
                     self.approval = Some(code);
                     self.needs_refresh = true;
                 }
@@ -624,18 +613,28 @@ impl Manager {
                     let name = workshop::login(&root, |code| {
                         let _ = tx.send(Ok(Done::Code(code.into())));
                     })?;
-                    Ok(Done::Status(format!("Heron · {name}")))
+                    Ok(Done::Status(workshop::account_message(
+                        current_locale(),
+                        &name,
+                    )))
                 }),
                 Action::Logout => {
                     workshop::logout(&skins::home()?)?;
+                    let l = current_locale();
                     if self.approval.take().is_some() {
                         self.job = None;
+                        self.result(l.text(
+                            "已取消登录猫尾",
+                            "猫尾へのログインをキャンセルしました",
+                            "Neko Tail sign-in cancelled",
+                        ));
+                    } else {
+                        self.result(l.text(
+                            "已退出猫尾账号",
+                            "猫尾アカウントからログアウトしました",
+                            "Signed out of your Neko Tail account",
+                        ));
                     }
-                    self.result(current_locale().text(
-                        "已退出 Heron",
-                        "ログアウトしました",
-                        "Signed out of Heron",
-                    ));
                     self.needs_refresh = true;
                 }
                 Action::Folder => {

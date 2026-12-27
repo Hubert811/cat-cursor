@@ -138,4 +138,4 @@ class Heron:
         name = profile.get("name") or ""
         if not isinstance(name, str) or not name.isprintable():
             name = ""
-        return Identity(self.issuer, claims["sub"], name.strip()[:64] or "Heron")
+        return Identity(self.issuer, claims["sub"], name.strip()[:64] or "Neko Tail")

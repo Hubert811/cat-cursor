@@ -42,6 +42,10 @@ fn main() {
                 | "--validate-skin" | "--share-skin" | "--publish-skin" | "--workshop"
                 | "--get-skin" | "--update-skins"),
             ) => {
+                if matches!(cmd, "--login" | "--logout" | "--publish-skin") {
+                    // Account commands return before the desktop initializes its locale.
+                    AppConfig::load(config_arg.as_deref());
+                }
                 if let Err(err) = skins::cli(cmd, &args.collect::<Vec<_>>()) {
                     eprintln!("CC: {err}");
                     std::process::exit(1);
@@ -100,8 +104,14 @@ fn print_help() {
     println!("  --list-skins | --validate-skin <folder|id> | --install-skin <folder|file.ccskin>");
     println!("  --share-skin <folder|id> | --publish-skin <folder|id>");
     println!(
-        "  --login | --logout | --workshop | --get-skin <id> | --update-skins | --check-update"
+        "  --login                     {}",
+        workshop::login_label(locale)
     );
+    println!(
+        "  --logout                    {}",
+        workshop::logout_label(locale)
+    );
+    println!("  --workshop | --get-skin <id> | --update-skins | --check-update");
     let default_skin = locale.text("默认皮肤", "初期スキン", "Default skin");
     println!(
         "\n{default_skin} · {}",

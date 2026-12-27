@@ -71,3 +71,36 @@ fn help_uses_the_config_language_in_either_argument_order() {
         }
     }
 }
+
+#[test]
+fn cli_names_neko_tail_in_help_and_when_publication_requires_login() {
+    let temp = tempfile::tempdir().unwrap();
+    let skin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/galleon-cel");
+    for (tag, login, account) in [
+        ("zh-CN", "登录猫尾", "猫尾账号"),
+        ("ja", "猫尾にログイン", "猫尾アカウント"),
+        ("en", "Sign in to Neko Tail", "Neko Tail account"),
+    ] {
+        let config = temp.path().join("test.toml");
+        std::fs::write(&config, format!("[display]\nlanguage='{tag}'")).unwrap();
+        let command = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_cat-cursor"));
+            cmd.current_dir(temp.path())
+                .env("HOME", temp.path())
+                .env("APPDATA", temp.path())
+                .arg("--config")
+                .arg(&config);
+            cmd
+        };
+        let help = command().arg("--help").output().unwrap();
+        assert!(help.status.success());
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert!(help.contains(login) && help.contains(account), "{help}");
+        assert!(!help.to_lowercase().contains("heron"));
+        let publish = command().arg("--publish-skin").arg(&skin).output().unwrap();
+        assert!(!publish.status.success());
+        let message = String::from_utf8(publish.stderr).unwrap();
+        assert!(message.contains(login), "{message}");
+        assert!(!message.to_lowercase().contains("heron"));
+    }
+}

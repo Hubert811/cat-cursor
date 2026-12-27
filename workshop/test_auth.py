@@ -148,6 +148,6 @@ class HeronTest(unittest.TestCase):
         self.profile["name"] = "A" * 100
         self.assertEqual(self.complete().name, "A" * 64)
         self.profile["name"] = "bad\n"
-        self.assertEqual(self.complete().name, "Heron")
+        self.assertEqual(self.complete().name, "Neko Tail")
         del self.profile["name"]
-        self.assertEqual(self.complete().name, "Heron")
+        self.assertEqual(self.complete().name, "Neko Tail")

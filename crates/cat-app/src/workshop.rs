@@ -3,6 +3,7 @@
 //! with them. Only the short user code may appear in the browser URL.
 use crate::skins::{self, LIMIT, Mode, Result, Skin};
 use cat_core::i18n::Locale;
+use cat_core::{tr, tr_format};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,77 @@ const AUTH_LIMIT: usize = 8192;
 
 pub fn web_url(locale: Locale) -> String {
     format!("{URL}/?lang={}", locale.text("zh", "ja", "en"))
+}
+
+pub fn login_label(locale: Locale) -> &'static str {
+    locale.text("登录猫尾", "猫尾にログイン", "Sign in to Neko Tail")
+}
+
+pub fn logout_label(locale: Locale) -> &'static str {
+    locale.text(
+        "退出猫尾账号",
+        "猫尾アカウントからログアウト",
+        "Sign out of your Neko Tail account",
+    )
+}
+
+pub fn verification_message(locale: Locale, code: &str) -> String {
+    let label = locale.text("核对码", "確認コード", "Verification code");
+    format!("{} · {label} {code}", login_label(locale))
+}
+
+pub fn account_message(locale: Locale, name: &str) -> String {
+    let account = locale.text("猫尾账号", "猫尾アカウント", "Neko Tail account");
+    format!("{account} · {name}")
+}
+
+fn sign_in_again() -> &'static str {
+    tr!(
+        "请重新登录猫尾",
+        "猫尾に再度ログインしてください",
+        "Sign in to Neko Tail again"
+    )
+}
+
+fn invalid_request() -> &'static str {
+    tr!(
+        "猫尾登录验证请求无效",
+        "猫尾のログイン確認リクエストが無効です",
+        "Invalid Neko Tail verification request"
+    )
+}
+
+fn invalid_session() -> &'static str {
+    tr!(
+        "猫尾登录凭据无效",
+        "猫尾のログイン情報が無効です",
+        "Invalid Neko Tail sign-in credentials"
+    )
+}
+
+fn invalid_lock() -> &'static str {
+    tr!(
+        "猫尾登录状态的锁文件无效",
+        "猫尾のログイン用ロックファイルが無効です",
+        "Invalid Neko Tail session lock file"
+    )
+}
+
+fn cancelled() -> &'static str {
+    tr!(
+        "猫尾登录已取消或已过期",
+        "猫尾へのログインがキャンセルされたか、期限切れになりました",
+        "Neko Tail sign-in cancelled or expired"
+    )
+}
+
+fn login_failed(status: u16) -> String {
+    tr_format!(
+        "登录猫尾失败（HTTP {}）",
+        "猫尾にログインできませんでした（HTTP {}）",
+        "Neko Tail sign-in failed (HTTP {})",
+        status
+    )
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -274,7 +346,7 @@ fn request(url: &str, max: usize, request: Request<'_>) -> Result<(u16, Vec<u8>)
 fn success((status, data): (u16, Vec<u8>)) -> Result<Vec<u8>> {
     match status {
         200..=299 => Ok(data),
-        401 => Err("Please sign in to Heron again".into()),
+        401 => Err(sign_in_again().into()),
         _ => Err(format!("CC HTTP {status}").into()),
     }
 }
@@ -326,7 +398,7 @@ impl Device {
             || !(1..=600).contains(&self.expires_in)
             || !(1..=self.expires_in).contains(&self.interval)
         {
-            return Err("Invalid Heron verification request".into());
+            return Err(invalid_request().into());
         }
         Ok(())
     }
@@ -368,13 +440,18 @@ fn session(home: &Path) -> Result<Session> {
     {
         use std::os::unix::fs::PermissionsExt;
         if path.symlink_metadata()?.permissions().mode() & 0o077 != 0 {
-            return Err("Insecure Heron session permissions".into());
+            return Err(tr!(
+                "猫尾登录凭据的文件权限不安全",
+                "猫尾のログイン情報のファイル権限が安全ではありません",
+                "Insecure file permissions for Neko Tail sign-in credentials"
+            )
+            .into());
         }
     }
     let s: Session = serde_json::from_slice(&skins::read_limit(&path, AUTH_LIMIT)?)
-        .map_err(|_| "Invalid Heron session")?;
+        .map_err(|_| invalid_session())?;
     if !s.valid() || s.expires_at <= now()? {
-        return Err("Please sign in to Heron again".into());
+        return Err(sign_in_again().into());
     }
     Ok(s)
 }
@@ -397,13 +474,13 @@ fn lock_session(home: &Path, advance: bool) -> Result<(fs::File, u64)> {
         .truncate(false)
         .open(&path)?;
     if !path.symlink_metadata()?.is_file() {
-        return Err("Invalid Heron session lock".into());
+        return Err(invalid_lock().into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if file.metadata()?.nlink() != 1 {
-            return Err("Invalid Heron session lock".into());
+            return Err(invalid_lock().into());
         }
     }
     file.lock()?;
@@ -436,12 +513,17 @@ fn poll(status: u16, data: &[u8]) -> Result<Option<Session>> {
     }
     match status {
         202 if serde_json::from_slice::<Pending>(data).is_ok_and(|p| p.pending) => Ok(None),
-        410 => Err("Heron sign-in cancelled or expired".into()),
+        410 => Err(cancelled().into()),
         200 => {
-            let token: Token =
-                serde_json::from_slice(data).map_err(|_| "Invalid Heron response")?;
+            let token: Token = serde_json::from_slice(data).map_err(|_| {
+                tr!(
+                    "猫尾登录响应无效",
+                    "猫尾のログイン応答が無効です",
+                    "Invalid Neko Tail sign-in response"
+                )
+            })?;
             if token.token_type != "Bearer" || !(1..=2592000).contains(&token.expires_in) {
-                return Err("Invalid Heron token".into());
+                return Err(invalid_session().into());
             }
             let s = Session {
                 workshop: URL.into(),
@@ -452,11 +534,11 @@ fn poll(status: u16, data: &[u8]) -> Result<Option<Session>> {
                 expires_at: now()? + token.expires_in,
             };
             if !s.valid() {
-                return Err("Invalid Heron session".into());
+                return Err(invalid_session().into());
             }
             Ok(Some(s))
         }
-        _ => Err(format!("Heron sign-in failed (HTTP {status})").into()),
+        _ => Err(login_failed(status).into()),
     }
 }
 
@@ -482,17 +564,16 @@ fn login_with(
     let start = Instant::now();
     let (status, data) = post(&format!("{URL}/v1/device"), b"{}")?;
     if status != 200 {
-        return Err(format!("Heron sign-in failed (HTTP {status})").into());
+        return Err(login_failed(status).into());
     }
-    let d: Device =
-        serde_json::from_slice(&data).map_err(|_| "Invalid Heron verification request")?;
+    let d: Device = serde_json::from_slice(&data).map_err(|_| invalid_request())?;
     d.validate()?;
     let expires = Duration::from_secs(d.expires_in);
     let interval = Duration::from_secs(d.interval);
     let active = || -> Result<fs::File> {
         let (lock, current) = lock_session(home, false)?;
         if current != generation || start.elapsed() >= expires {
-            return Err("Heron sign-in cancelled or expired".into());
+            return Err(cancelled().into());
         }
         Ok(lock)
     };
@@ -574,10 +655,21 @@ pub fn update(home: &Path) -> Result<usize> {
 }
 
 pub fn publish(home: &Path, skin: &Skin, displayed_author: Option<&str>) -> Result<()> {
-    let s = session(home).map_err(|_| "Please sign in to Heron to share skins")?;
+    let s = session(home).map_err(|_| {
+        tr!(
+            "请先登录猫尾再发布皮肤",
+            "スキンを公開するには猫尾にログインしてください",
+            "Sign in to Neko Tail to publish skins"
+        )
+    })?;
     // The CLI may have changed the active account since the menu opened.
     if displayed_author.is_some_and(|label| label != s.label()) {
-        return Err("Heron account changed. Check the author before publishing.".into());
+        return Err(tr!(
+            "猫尾账号已切换，请在发布前确认作者。",
+            "猫尾アカウントが変更されました。公開前に作者を確認してください。",
+            "Neko Tail account changed. Check the author before publishing."
+        )
+        .into());
     }
     let body = skin.pack()?;
     let response = request(
@@ -721,6 +813,24 @@ mod tests {
     }
 
     #[test]
+    fn authentication_errors_name_the_account_service_without_internal_labels() {
+        for err in [
+            success((401, vec![])).err().unwrap(),
+            poll(410, b"").err().unwrap(),
+            poll(503, b"").err().unwrap(),
+            poll(200, br#"{"error":"internal"}"#).err().unwrap(),
+            device("bad").validate().unwrap_err(),
+        ] {
+            let text = err.to_string();
+            assert!(
+                text.contains("猫尾") || text.contains("Neko Tail"),
+                "{text}"
+            );
+            assert!(!text.to_lowercase().contains("heron"), "{text}");
+        }
+    }
+
+    #[test]
     fn pending_and_cancelled_do_not_grant_access() {
         assert!(poll(202, br#"{"pending":true}"#).unwrap().is_none());
         assert!(poll(202, br#"{"pending":false}"#).is_err());
@@ -842,7 +952,17 @@ mod tests {
             Skin::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/galleon-cel"))
                 .unwrap();
         let err = publish(home, &skin, Some("小花 · #fff123de4567")).unwrap_err();
-        assert!(err.to_string().contains("account changed"));
+        let message = err.to_string();
+        assert!(
+            [
+                "猫尾账号已切换",
+                "猫尾アカウントが変更",
+                "Neko Tail account changed"
+            ]
+            .iter()
+            .any(|label| message.contains(label)),
+            "{message}"
+        );
     }
 
     #[test]

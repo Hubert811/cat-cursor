@@ -4,10 +4,10 @@
 
 ## 登录、评论和发布
 
-1. 点击皮肤卡片进入详情页，使用 [Heron](https://user.neko-tail.wang/) 登录。每个账号可给每款皮肤评 1～5 星，重新评分替换前一次。每条评论限 1～1,000 个字符，附发布时页面所示的皮肤版本、署名和 UTC 时间。登录后只能删除自己的评论。
+1. 点击皮肤卡片进入详情页，选择「登录猫尾」。每个[猫尾账号](https://user.neko-tail.wang/)可给每款皮肤评 1～5 星，重新评分替换前一次。每条评论限 1～1,000 个字符，附发布时页面所示的皮肤版本、署名和 UTC 时间。登录后只能删除自己的评论。
 2. 发布前用 `cat-cursor --validate-skin "角色目录"` 检查设计。运行 `cat-cursor --login` 打开浏览器，核对 CC 显示的 8 位码与网页一致，再点击「核对并授权」。只批准自己刚刚发起的登录。设备码 10 分钟后过期，授权完成后返回 CC。
-3. 使用 `cat-cursor --publish-skin "角色目录"` 上传。新皮肤的 ID 归首次发布它的 Heron 账号所有，只有该账号可发布更新。公开署名由显示名和工坊随机分配的固定编号组成，重名不会混淆作者。改名后重新登录会同步署名。升级前的作品归官方 `Custom Cursor · #cc` 所有，保留历史版本，普通账号不能接管。
-4. `cat-cursor --logout` 只清除本机凭据。网页「退出工坊」只注销当前工坊网页会话。桌面端发布授权最长 30 天，在[账户页](https://cc.neko-tail.wang/workshop/account)可随时撤销所有桌面端授权。请勿分享 `heron-session.json`、设备码或客户端密钥。只想导出文件时用 `--share-skin`，无需登录。
+3. 使用 `cat-cursor --publish-skin "角色目录"` 上传。新皮肤的 ID 归首次发布它的猫尾账号所有，只有该账号可发布更新。公开署名由显示名和工坊随机分配的固定编号组成，重名不会混淆作者。改名后重新登录会同步署名。升级前的作品归官方 `Custom Cursor · #cc` 所有，保留历史版本，普通账号不能接管。
+4. `cat-cursor --logout` 只清除本机凭据。网页「退出工坊」只注销当前工坊网页会话。桌面端发布授权最长 30 天，在[账户页](https://cc.neko-tail.wang/workshop/account)可随时撤销所有桌面端授权。请勿分享本机的登录凭据文件、设备码或客户端密钥。只想导出文件时用 `--share-skin`，无需登录。
 
 从内网版迁移后请重新登录。CC 通过系统的 HTTPS 信任链访问公网工坊，旧的 `workshop-ca.pem` 不再读取。旧设备凭据不能用于新站。已安装的工坊皮肤只有在作者编号吻合时才能继续自动更新。
 
@@ -15,18 +15,18 @@
 
 BoardLight 运行独立的 Cloudflare Tunnel。它仅将 `cc.neko-tail.wang` 转给 `127.0.0.1:9463` 上的 Nginx。站点根目录提供静态产品页，Nginx 将 `/workshop/` 及以下请求原样转发给 `127.0.0.1:9462` 的 Python 服务。两端都只监听回环地址。公网访问使用 HTTPS，无需在路由器上开放端口。代理不记录访问日志，也不缓存工坊响应。
 
-### Heron 客户端
+### 猫尾账号的 OIDC 配置
 
-先在正式 Heron 登记机密客户端。只允许下表中的精确回调，使用独立生成的密钥。在 BoardLight 服务用户的 `~/.config/cat-cursor-workshop/heron.json` 中保存四个字符串。目录权限为 `0700`，文件权限为 `0600`。不要把客户端密钥、隧道凭据或用户令牌放进仓库、命令参数或日志。
+先在猫尾账号服务的生产环境登记机密客户端。只允许下表中的精确回调，使用独立生成的密钥。在 BoardLight 服务用户的 `~/.config/cat-cursor-workshop/heron.json` 中保存四个字符串。目录权限为 `0700`，文件权限为 `0600`。不要把客户端密钥、隧道凭据或用户令牌放进仓库、命令参数或日志。
 
 | 字段 | 值 |
 | --- | --- |
 | `issuer` | `https://user.neko-tail.wang` |
 | `client_id` | `cat-cursor-workshop` |
-| `client_secret` | 由 Heron 发放并保存在服务端 |
+| `client_secret` | 由猫尾账号服务发放，仅保存在工坊服务端 |
 | `redirect_uri` | `https://cc.neko-tail.wang/workshop/auth/callback` |
 
-工坊以 `openid profile` 范围使用授权码流程、S256 PKCE 和 `client_secret_basic`。登录状态与浏览器绑定且只能消费一次。服务从 Heron JWKS 获取签名公钥，校验 RS256 签名、签发方、受众、有效期和 nonce，再核对 UserInfo 的 subject。数据库以 `(issuer, subject)` 唯一识别用户，接口只公开显示名和工坊编号。Heron 的令牌不会传给 CC。网页会话期限为 12 小时，使用 Secure、HttpOnly、SameSite=Lax Cookie，路径限制在 `/workshop/`，写操作校验来源和 CSRF 令牌。桌面凭据与网页会话分开，数据库只保存二者的摘要。
+工坊以 `openid profile` 范围使用授权码流程、S256 PKCE 和 `client_secret_basic`。登录状态与浏览器绑定且只能消费一次。工坊从猫尾账号服务的 JWKS 端点获取签名公钥，校验 RS256 签名、签发方、受众、有效期和 nonce，再核对 UserInfo 的 subject。数据库以 `(issuer, subject)` 唯一识别用户，接口只公开显示名和工坊编号。工坊不会将猫尾账号的令牌传给 CC。网页会话期限为 12 小时，使用 Secure、HttpOnly、SameSite=Lax Cookie，路径限制在 `/workshop/`，写操作校验来源和 CSRF 令牌。桌面凭据与网页会话分开，数据库只保存二者的摘要。
 
 ### 服务安装与升级
 

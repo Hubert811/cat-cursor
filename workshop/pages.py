@@ -25,11 +25,14 @@ class Page:
     def t(self, zh, ja, en):
         return {"zh": zh, "ja": ja, "en": en}[self.lang]
 
+    def sign_in_label(self):
+        return self.t("登录猫尾", "猫尾にログイン", "Sign in to Neko Tail")
+
     def layout(self, title, caption, content, path="/"):
         if self.user:
             sign = f'<a href="{MOUNT}/account">{esc(self.user["name"])} · #{self.user["id"]}</a>'
         else:
-            sign = f'<a href="{login_url(path)}">{self.t("登录 Heron", "Heron ログイン", "Sign in with Heron")}</a>'
+            sign = f'<a href="{login_url(path)}">{self.sign_in_label()}</a>'
         language = MOUNT + esc(path) + ("&amp;" if "?" in path else "?") + "lang="
         return TEMPLATE.substitute(
             mount=MOUNT,
@@ -91,9 +94,9 @@ class Page:
         return self.layout(
             t("创意工坊", "ワークショップ", "Workshop"),
             t(
-                "用 CC 导入皮肤包。登录 Heron 后可以评分、评论或授权发布。",
-                "スキンは CC に読み込めます。Heron にログインして評価、コメント、公開の許可ができます。",
-                "Import skins in CC. Sign in with Heron to rate, comment or authorize publishing.",
+                "用 CC 导入皮肤包。登录猫尾后可以评分、评论或授权发布。",
+                "スキンは CC に読み込めます。猫尾にログインすると、評価やコメントの投稿、公開の許可ができます。",
+                "Import skins in CC. Sign in to Neko Tail to rate, comment or authorize publishing.",
             ),
             f"<section>{cards}</section>",
         )
@@ -103,7 +106,10 @@ class Page:
         title = t("我的账户", "アカウント", "Account")
         if not self.user:
             return self.layout(
-                title, "", f'<a href="{login_url("/account")}">Heron ↗</a>', "/account"
+                title,
+                "",
+                f'<a href="{login_url("/account")}">{self.sign_in_label()} ↗</a>',
+                "/account",
             )
         result = {
             "revoked": t(
@@ -158,7 +164,7 @@ class Page:
             "Approve only your own request. Match the 8 characters in CC. Never approve a link someone sent you.",
         )
         if not self.user:
-            body = f'<a class="download" href="{login_url(path)}">{t("登录 Heron", "Heron ログイン", "Sign in with Heron")} ↗</a>'
+            body = f'<a class="download" href="{login_url(path)}">{self.sign_in_label()} ↗</a>'
         else:
             desc = t(
                 "接下来 30 天，该设备能用你的作者身份上传和更新皮肤。",
@@ -199,7 +205,7 @@ class Page:
               <button>{t("发表评论", "投稿", "Post comment")}</button>""",
             )
         else:
-            body += f'<a href="{login_url(path)}">{t("登录 Heron 后评分或评论", "Heron にログインして評価・コメント", "Sign in with Heron to rate or comment")} ↗</a>'
+            body += f'<a href="{login_url(path)}">{t("登录猫尾后评分或评论", "猫尾にログインして評価・コメント", "Sign in to Neko Tail to rate or comment")} ↗</a>'
         for entry in comments[:50]:
             created = datetime.fromtimestamp(entry["created"], UTC).strftime(
                 "%Y-%m-%d %H:%M UTC"

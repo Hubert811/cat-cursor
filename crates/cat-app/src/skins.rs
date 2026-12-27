@@ -383,8 +383,11 @@ pub fn cli(command: &str, args: &[std::ffi::OsString]) -> Result<()> {
     };
     match command {
         "--login" => {
-            let user = workshop::login(&root, |c| println!("Heron · {c}"))?;
-            println!("CC · {user}");
+            let locale = cat_core::i18n::current_locale();
+            let user = workshop::login(&root, |code| {
+                println!("{}", workshop::verification_message(locale, code))
+            })?;
+            println!("{}", workshop::account_message(locale, &user));
         }
         "--logout" => workshop::logout(&root)?,
         "--list-skins" => {

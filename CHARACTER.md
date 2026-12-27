@@ -79,7 +79,7 @@ manifest = "skin.json"
 | 浏览创意工坊 | `cat-cursor --workshop` | 查看可下载的皮肤、版本、作者、评分和评论数 |
 | 从工坊安装 | `cat-cursor --get-skin cc-orbit` | 按 ID 下载、核对摘要和清单、安装 |
 | 更新工坊皮肤 | `cat-cursor --update-skins` | 只检查从该工坊安装的皮肤 |
-| 授权发布 | `cat-cursor --login` | 在浏览器里登录 Heron，核对 CC 显示的 8 位设备码并授权 |
+| 授权发布 | `cat-cursor --login` | 在浏览器里登录猫尾，核对 CC 显示的 8 位设备码并授权 |
 | 发布自己制作的皮肤 | `cat-cursor --publish-skin "角色目录"` | 以已授权的作者身份将皮肤上传到工坊 |
 | 退出桌面端 | `cat-cursor --logout` | 清除本机的发布凭据 |
 
@@ -87,7 +87,7 @@ manifest = "skin.json"
 
 CC 会把清单和固定的设计文件打包为 `.ccskin`，无需手工压缩。在托盘的「皮肤 → 导入与导出」中选择「导出当前皮肤」，即可获取文件。请使用普通文件，勿使用符号链接。`skin.json` 最多 64 KiB，`model.json` 最多 512 KiB，PNG 单边最多 8192 像素、总面积最多 16,777,216 像素。包含 Base64 编码开销的整个包不能超过 16 MiB。试用配置和个人偏好不会随包分享。
 
-只有用户明确要求发布、且有权分享全部素材时才使用 `--publish-skin`。仅需交付给用户时，提供导出的 `.ccskin` 即可。首次发布前请选用独立的 ID，之后只有同一个 Heron 账号能更新它。官方示例 `cc-orbit` 的 ID 已保留。请让用户亲自登录和核对设备码，不要索取登录凭据，也不要把账号、凭据或私人参考照片写进皮肤。
+只有用户明确要求发布、且有权分享全部素材时才使用 `--publish-skin`。仅需交付给用户时，提供导出的 `.ccskin` 即可。首次发布前请选用独立的 ID，之后只有同一个猫尾账号能更新它。官方示例 `cc-orbit` 的 ID 已保留。请让用户亲自登录和核对设备码，不要索取登录凭据，也不要把账号、凭据或私人参考照片写进皮肤。
 
 在[创意工坊](https://cc.neko-tail.wang/workshop/)中点击角色，能查看作者的显示名和固定编号、各版本的评论。登录后每人可给每款皮肤评 1～5 星，改分会替换原评分。可以发布新评论和删除自己的评论。桌面端发布权限有效期 30 天，可在[账户页](https://cc.neko-tail.wang/workshop/account)撤销所有设备的授权。授权时确认登录页位于 `user.neko-tail.wang`，回到 `cc.neko-tail.wang/workshop/` 后再核对设备码。从内网版本升级后需要重新登录。详见[工坊说明](workshop/README.md)。
 
