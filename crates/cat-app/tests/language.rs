@@ -55,6 +55,16 @@ fn help_uses_the_config_language_in_either_argument_order() {
             assert!(help.starts_with("Custom Cursor (CC)"), "{help}");
             assert!(help.contains("cat-cursor [--config"), "{help}");
             assert!(help.contains(usage), "{help}");
+            let debug = match tag {
+                "ja-JP" => "トラブルシューティング",
+                "en" => "Troubleshooting",
+                _ => "排错模式",
+            };
+            assert!(
+                help.lines()
+                    .any(|line| line.contains("--debug") && line.contains(debug)),
+                "{help}"
+            );
             let default_skin = match tag {
                 "ja-JP" => "メインクーン（シャオイエ）",
                 "en" => "Maine Coon (Shaoye)",

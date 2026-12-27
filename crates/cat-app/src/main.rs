@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod config;
 mod desktop;
 mod platform;
@@ -14,9 +16,23 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::AppConfig;
 
+#[cfg(windows)]
+fn attach_console(debug: bool) {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole};
+
+    // CLI commands can reuse the invoking terminal. Only a troubleshooting
+    // launch from outside a terminal should create a new console.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 && debug {
+            AllocConsole();
+        }
+    }
+}
+
 fn main() {
     let mut config_arg = None;
     let mut help = false;
+    let mut debug = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -26,7 +42,10 @@ fn main() {
                 }
             }
             Some("-h" | "--help") => help = true,
+            Some("--debug") => debug = true,
             Some("--check-update") => {
+                #[cfg(windows)]
+                attach_console(false);
                 match update::check(false) {
                     Ok(Some(v)) => println!("CC {v} available"),
                     Ok(None) => println!("CC {} is current", env!("CARGO_PKG_VERSION")),
@@ -42,6 +61,8 @@ fn main() {
                 | "--validate-skin" | "--share-skin" | "--publish-skin" | "--workshop"
                 | "--get-skin" | "--update-skins"),
             ) => {
+                #[cfg(windows)]
+                attach_console(false);
                 if matches!(cmd, "--login" | "--logout" | "--publish-skin") {
                     // Account commands return before the desktop initializes its locale.
                     AppConfig::load(config_arg.as_deref());
@@ -56,9 +77,22 @@ fn main() {
         }
     }
 
+    #[cfg(windows)]
+    if help || debug {
+        attach_console(debug && !help);
+    }
+
     if !help {
-        let filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"));
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            let defaults = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
+            if debug {
+                EnvFilter::new(format!(
+                    "{defaults},cat_cursor=debug,cat_core=debug,cat_render=debug"
+                ))
+            } else {
+                EnvFilter::new(defaults)
+            }
+        });
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
 
@@ -97,10 +131,16 @@ fn print_help() {
         "Use this configuration file",
     );
     let help = locale.text("显示帮助", "ヘルプを表示", "Show help");
+    let debug = locale.text(
+        "排错模式，显示详细日志（Windows 下打开终端）",
+        "トラブルシューティング用の詳細ログを表示（Windows ではコンソールを使用）",
+        "Troubleshooting mode with detailed logs in the console",
+    );
     println!(
-        "Custom Cursor (CC) — {description}\n\n{usage}\n  cat-cursor [--config <config.toml>] [--help]"
+        "Custom Cursor (CC) — {description}\n\n{usage}\n  cat-cursor [--config <config.toml>] [--debug] [--help]"
     );
     println!("\n  -c, --config <config.toml>  {config}\n  -h, --help                  {help}");
+    println!("  --debug                     {debug}");
     println!("  --list-skins | --validate-skin <folder|id> | --install-skin <folder|file.ccskin>");
     println!("  --share-skin <folder|id> | --publish-skin <folder|id>");
     println!(

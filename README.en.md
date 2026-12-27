@@ -24,6 +24,8 @@ Choose the archive for your system on [Git](https://git.neko-tail.wang/aria/cat-
 
 This guide covers the current source tree. Check the release notes for features in a particular build. The executable and configuration directory keep the name `cat-cursor`. Commands below assume it’s on your `PATH`. From the extracted folder, use `./cat-cursor` or `.\cat-cursor.exe` in PowerShell.
 
+On Windows, double-clicking CC or starting it at sign-in opens no console. For troubleshooting, quit CC from the tray, then run `.\cat-cursor.exe --debug` in PowerShell from the extracted folder. Detailed logging lasts for that run only.
+
 ## Play with Shaoye
 
 Open CC from the menu bar or system tray. If you already have a skin selected, CC keeps it. Choose **Skin → Maine Coon (Shaoye)** to switch back. Use **Size** to scale him from 35% to 300%, or try **Preview → Meow (Silent)**.
