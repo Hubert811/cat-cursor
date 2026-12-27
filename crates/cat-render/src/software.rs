@@ -1,8 +1,9 @@
 //! Rasterize directly into a top-down Windows DIB. All tiny-skia inputs use
 //! BGRA channel order so no full-screen conversion or extra framebuffer is needed.
+use crate::footprints::Trail;
 use crate::rig::ProceduralCatRig;
 use crate::safe_area::{Frame, SafeArea};
-use crate::{DotStyle, SkinSource};
+use crate::{CelRig, DotStyle, SkinSource};
 use cat_core::{DotMode, RenderState, SpriteSheetMeta};
 use tiny_skia::{
     FillRule, FilterQuality, IntSize, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, Rect,
@@ -13,7 +14,10 @@ use tiny_skia::{
 pub struct SoftwareRenderer {
     rig: ProceduralCatRig,
     safe_area: SafeArea,
+    cel: Option<CelRig>,
     atlas: Option<(Pixmap, SpriteSheetMeta)>,
+    trail: Trail,
+    trail_sheet: Option<Pixmap>,
 }
 
 impl SoftwareRenderer {
@@ -25,9 +29,15 @@ impl SoftwareRenderer {
 
     pub fn reload_skin(&mut self, skin: SkinSource) {
         self.reset_motion();
+        self.cel = None;
         self.atlas = match skin {
             SkinSource::ProceduralVector => None,
-            SkinSource::ExternalSprite(mut atlas) => {
+            SkinSource::Cel(model) => {
+                self.cel = Some(CelRig::new(*model));
+                None
+            }
+            SkinSource::ExternalSprite(atlas) => {
+                let mut atlas = *atlas;
                 // PNG data arrives as straight RGBA. Convert once per skin.
                 for [r, g, b, a] in atlas.rgba.as_chunks_mut::<4>().0 {
                     let premul = |c: u8| ((u16::from(c) * u16::from(*a) + 127) / 255) as u8;
@@ -43,6 +53,7 @@ impl SoftwareRenderer {
     pub fn reset_motion(&mut self) {
         self.rig.reset_motion();
         self.safe_area.reset_motion();
+        self.trail = Trail::default();
     }
 
     pub fn render(
@@ -55,6 +66,9 @@ impl SoftwareRenderer {
         cat_scale: f32,
     ) {
         pixels.fill(0);
+        if !state.has_cursor || !state.show_cat {
+            self.trail = Trail::default();
+        }
         if !state.has_cursor {
             return;
         }
@@ -123,7 +137,7 @@ impl SoftwareRenderer {
         scale: f32,
         dpi: f32,
     ) {
-        let (image, frame, uv, quality) = if let Some((image, meta)) = &self.atlas {
+        let (image, frame, uv, quality, tracks) = if let Some((image, meta)) = &self.atlas {
             let mut uv = meta.resolve_state(state);
             if uv.flip_x {
                 std::mem::swap(&mut uv.u0, &mut uv.u1);
@@ -137,12 +151,34 @@ impl SoftwareRenderer {
                 frame,
                 [uv.u0, uv.v0, uv.u1, uv.v1],
                 FilterQuality::Nearest,
+                None,
+            )
+        } else if let Some(cel) = &mut self.cel {
+            let frame = cel.render(state, true).1;
+            (
+                cel.rendered_image(),
+                frame,
+                [0., 0., 1., 1.],
+                FilterQuality::Bilinear,
+                cel.footprints().then_some(&*cel),
             )
         } else {
             let (image, frame) = self.rig.render_bgra(state, scale);
-            (image, frame, [0., 0., 1., 1.], FilterQuality::Bilinear)
+            (
+                image,
+                frame,
+                [0., 0., 1., 1.],
+                FilterQuality::Bilinear,
+                None,
+            )
         };
         let ([x, y], [w, h]) = self.safe_area.place(viewport, state, scale, frame);
+        if let Some(cel) = tracks {
+            self.trail.update(state, [x, y], [w, h], |left, phase| {
+                cel.foot_contact(left, phase, state)
+            });
+            self.trail.draw_bgra(dst, dpi, &mut self.trail_sheet);
+        }
         let left = (x - w * 0.5) * dpi;
         let top = (y - h * 0.5) * dpi;
         let [u0, v0, u1, v1] = uv;
@@ -242,7 +278,7 @@ mod tests {
     #[test]
     fn external_frame_is_cropped_flipped_and_premultiplied_in_bgra_order() {
         let mut r = SoftwareRenderer::new(SkinSource::ProceduralVector);
-        r.reload_skin(SkinSource::ExternalSprite(SkinAtlas {
+        r.reload_skin(SkinSource::ExternalSprite(Box::new(SkinAtlas {
             width: 4,
             height: 1,
             rgba: vec![
@@ -253,6 +289,7 @@ mod tests {
                 sheet_height: 1,
                 frame_width: 2,
                 frame_height: 1,
+                behavior: None,
                 animations: [(
                     "idle".to_owned(),
                     AnimationSpec {
@@ -266,7 +303,7 @@ mod tests {
                 )]
                 .into(),
             },
-        }));
+        })));
         let mut s = state();
         s.anim_time = 1.;
         s.cat_pos = (10., 10.);
@@ -279,6 +316,86 @@ mod tests {
             bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count(),
             8
         );
+    }
+
+    #[test]
+    fn cel_uses_premultiplied_bgra_and_clears_after_switching() {
+        let model = crate::CelModel::from_json_str(
+            r#"{"parts":[{"id":"dot","at":[0,21,0],"radius":[20,20,20],"color":[255,0,0]}]}"#,
+        )
+        .unwrap();
+        let mut renderer = SoftwareRenderer::new(SkinSource::Cel(Box::new(model)));
+        let mut s = state();
+        s.cat_pos = (0., 0.);
+        let mut out = vec![0; 320 * 240 * 4];
+        renderer.render(&mut out, (320, 240), 1., &s, &DotStyle::default(), 1.);
+        let mut red = 0;
+        for (i, p) in out.as_chunks::<4>().0.iter().enumerate() {
+            assert!(p[..3].iter().all(|v| *v <= p[3]));
+            if p[3] > 0 {
+                assert!((8..312).contains(&(i % 320)) && (8..232).contains(&(i / 320)));
+            }
+            if p[2] > 200 && p[0] == 0 && p[1] == 0 {
+                red += 1;
+            }
+        }
+        assert!(red > 400);
+        renderer.reload_skin(SkinSource::ProceduralVector);
+        renderer.render(&mut out, (320, 240), 1., &s, &DotStyle::default(), 1.);
+        assert!(
+            out.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[2] <= 200 || p[1] > 0)
+        );
+    }
+
+    #[test]
+    fn galleon_leaves_premultiplied_pits_and_skin_switches_clear_them() {
+        let model = crate::CelModel::from_json_str(include_str!(
+            "../../../examples/galleon-cel/model.json"
+        ))
+        .unwrap();
+        let mut renderer = SoftwareRenderer::new(SkinSource::Cel(Box::new(model)));
+        let mut s = state();
+        s.action = cat_core::CatAction::Walk;
+        s.gait = s.action;
+        s.yaw = 0.;
+        let mut bytes = vec![0; 520 * 240 * 4];
+        let draw = |r: &mut SoftwareRenderer, bytes: &mut [u8], s: &RenderState| {
+            r.render(bytes, (520, 240), 1., s, &DotStyle::default(), 1.);
+        };
+        for (x, phase) in [(100., 1.), (109., 2.)] {
+            s.cat_pos = (x, 170.);
+            s.gait_phase = phase;
+            s.total_time += 0.1;
+            draw(&mut renderer, &mut bytes, &s);
+        }
+        s.gait = cat_core::CatAction::Idle;
+        s.action = s.gait;
+        s.cat_pos = (420., 170.);
+        s.total_time += 0.2;
+        draw(&mut renderer, &mut bytes, &s);
+        let old_pit = |bytes: &[u8]| {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| i % 520 < 200 && p[3] != 0)
+                .count()
+        };
+        assert!(old_pit(&bytes) > 100);
+        assert!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3].iter().all(|&c| c <= p[3]))
+        );
+        renderer.reload_skin(SkinSource::ProceduralVector);
+        draw(&mut renderer, &mut bytes, &s);
+        assert_eq!(old_pit(&bytes), 0);
     }
 
     #[test]

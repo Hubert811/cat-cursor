@@ -149,6 +149,37 @@ mod tests {
     }
 
     #[test]
+    fn contact_corrections_preserve_the_probe_and_backstep_support() {
+        let mut world = CatWorld::new(PhysicsParams::default());
+        world.push_input(cat_core::GlobalInput::PointerMove { x: 300., y: 300. });
+        let mut animator = super::super::Animator::default();
+        let mut lifted = [false; 4];
+        let mut probed = false;
+        for _ in 0..180 {
+            world.step(DT);
+            let s = world.snapshot();
+            let p = animator.update(&s, 1.);
+            let Some(progress) = s.retreat_progress else {
+                continue;
+            };
+            let height = p.legs.map(|leg| leg.y);
+            if progress == 0. {
+                assert_eq!([height[0], height[1], height[3]], [0.; 3]);
+                probed |= height[2] > 6. && p.legs[2].z < -20.;
+                continue;
+            }
+            for (seen, y) in lifted.iter_mut().zip(height) {
+                *seen |= y > 2.;
+            }
+            for pair in height.as_chunks::<2>().0 {
+                assert!(pair[0] < 1. || pair[1] < 1., "{progress}: {height:?}");
+            }
+        }
+        assert!(probed);
+        assert!(lifted.into_iter().all(|leg| leg));
+    }
+
+    #[test]
     fn planted_feet_hold_their_floor_position_during_a_small_turn() {
         let (mut feet, mut s) = fixture();
         s.cat_pos = (0.5 * SCALE, 0.4 * SCALE * ELEV_SIN);

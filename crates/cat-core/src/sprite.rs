@@ -36,6 +36,8 @@ pub struct SpriteSheetMeta {
     pub frame_width: u32,
     pub frame_height: u32,
     pub animations: HashMap<String, AnimationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<crate::Behavior>,
 }
 
 /// 传给 GPU 渲染器的单帧 UV 裁剪矩形与翻转标记
@@ -175,19 +177,87 @@ impl SpriteSheetMeta {
             frame_width: 64,
             frame_height: 64,
             animations,
+            behavior: None,
         }
     }
 
     pub fn from_toml_str(src: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(src)
+        toml::from_str(src).and_then(Self::validated)
     }
 
     pub fn from_json_str(src: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(src)
+        serde_json::from_str(src).and_then(Self::validated)
+    }
+
+    fn validated<E: serde::de::Error>(self) -> Result<Self, E> {
+        if self.frame_width == 0
+            || self.frame_height == 0
+            || self.sheet_width < self.frame_width
+            || self.sheet_height < self.frame_height
+        {
+            return Err(E::custom("invalid sprite sheet or frame dimensions"));
+        }
+        let rows = self.sheet_height / self.frame_height;
+        let cols = self.sheet_width / self.frame_width;
+        for (key, spec) in &self.animations {
+            if spec.row >= rows
+                || spec.col_start >= cols
+                || spec.frames == 0
+                || spec.frames > cols - spec.col_start
+                || !spec.fps.is_finite()
+                || spec.fps <= 0.
+            {
+                return Err(E::custom(format!(
+                    "invalid sprite range or fps for animations.{key}"
+                )));
+            }
+        }
+        if let Some(behavior) = &self.behavior {
+            behavior.validate(&self).map_err(E::custom)?;
+        }
+        Ok(self)
     }
 
     /// 外部精灵使用独立的上下滚动片段；旧图集没有 scroll_down 时仍复用 scroll_up。
     pub fn resolve_state(&self, state: &crate::RenderState) -> FrameUv {
+        if let Some(preview) = state.preview
+            && self.animations.contains_key(preview.name())
+        {
+            return self.frame_for_key(preview.name(), preview.elapsed);
+        }
+        if let (Some(behavior), Some(reaction)) = (&self.behavior, state.reaction)
+            && let Some(key) = behavior.clip(reaction)
+        {
+            return self.frame_for_key(key, reaction.elapsed);
+        }
+        if let Some(progress) = state.retreat_progress {
+            // Match the planted foot to distance even if the display rate,
+            // character size or clearance distance changes during the walk.
+            let (key, phase) = if progress == 0. {
+                ("probe", state.retreat_probe)
+            } else {
+                (
+                    "backstep",
+                    (-state.gait_phase / std::f32::consts::TAU).fract(),
+                )
+            };
+            if let Some(spec) = self.animations.get(key) {
+                let index =
+                    ((phase * spec.frames as f32) as u32).min(spec.frames.saturating_sub(1));
+                let mut uv = self.uv(Some(spec), index);
+                uv.flip_x ^= state.yaw.cos() > 0.;
+                return uv;
+            }
+        }
+        if matches!(state.action, CatAction::Walk | CatAction::Run)
+            && let Some((specific, general)) = state.movement_mode.keys(state.direction)
+        {
+            for key in [specific, general] {
+                if self.animations.contains_key(key) {
+                    return self.frame_for_key(key, state.anim_time);
+                }
+            }
+        }
         if state.action == CatAction::Roll
             && state.roll_direction > 0.
             && self.animations.contains_key("scroll_down")
@@ -210,18 +280,25 @@ impl SpriteSheetMeta {
             .or_else(|| self.animations.get("idle"))
             .or_else(|| self.animations.values().next());
 
-        let (row, col, flip_x, frame_index) = match spec {
+        let index = match spec {
             Some(spec) => {
                 let count = spec.frames.max(1);
                 let raw = (anim_time.max(0.0) * spec.fps.max(0.1)).floor() as u32;
-                let idx = if spec.looping {
+                if spec.looping {
                     raw % count
                 } else {
                     raw.min(count - 1)
-                };
-                (spec.row, spec.col_start + idx, spec.flip_x, idx)
+                }
             }
-            None => (0, 0, false, 0),
+            None => 0,
+        };
+        self.uv(spec, index)
+    }
+
+    fn uv(&self, spec: Option<&AnimationSpec>, frame_index: u32) -> FrameUv {
+        let (row, col, flip_x) = match spec {
+            Some(s) => (s.row, s.col_start + frame_index, s.flip_x),
+            None => (0, 0, false),
         };
 
         let sw = self.sheet_width.max(1) as f32;

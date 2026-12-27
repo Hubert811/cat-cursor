@@ -1,3 +1,10 @@
+mod cel;
+pub use cel::{CelModel, CelRig};
+#[cfg(target_os = "macos")]
+mod desktop;
+mod footprints;
+#[cfg(target_os = "macos")]
+pub use desktop::DisplayView;
 mod model;
 mod pose;
 pub mod procedural;
@@ -12,6 +19,7 @@ use bytemuck::{Pod, Zeroable};
 use cat_core::{DotMode, RenderState, SpriteSheetMeta, tr, tr_format};
 use tracing::{info, warn};
 
+use crate::footprints::{Trail, TrailGpu};
 use crate::rig::{ProceduralCatRig, RIG_TEX_SIZE};
 use crate::safe_area::{Frame, SafeArea};
 
@@ -45,6 +53,14 @@ pub struct SkinAtlas {
 }
 
 impl SkinAtlas {
+    const MAX_DIMENSION: u32 = 8192;
+
+    fn valid_dimensions(width: u32, height: u32) -> bool {
+        (1..=Self::MAX_DIMENSION).contains(&width)
+            && (1..=Self::MAX_DIMENSION).contains(&height)
+            && u64::from(width) * u64::from(height) <= 16 * 1024 * 1024
+    }
+
     pub fn builtin() -> Self {
         let (width, height, rgba, meta) = procedural::generate_builtin_cat_sheet();
         Self {
@@ -56,7 +72,28 @@ impl SkinAtlas {
     }
 
     pub fn load_from_files(png_path: &Path, meta_path: Option<&Path>) -> Result<Self, String> {
-        let img = image::open(png_path)
+        use image::ImageDecoder;
+        // Read dimensions from the same decoder we will consume, before
+        // allocating a frame for a user-supplied skin.
+        let read = || -> image::ImageResult<image::DynamicImage> {
+            let mut input = image::ImageReader::open(png_path)?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(Self::MAX_DIMENSION);
+            limits.max_image_height = Some(Self::MAX_DIMENSION);
+            limits.max_alloc = Some(160 * 1024 * 1024);
+            input.limits(limits);
+            let decoder = input.into_decoder()?;
+            let (width, height) = decoder.dimensions();
+            if !Self::valid_dimensions(width, height) {
+                return Err(image::ImageError::Limits(
+                    image::error::LimitError::from_kind(
+                        image::error::LimitErrorKind::DimensionError,
+                    ),
+                ));
+            }
+            image::DynamicImage::from_decoder(decoder)
+        };
+        let img = read()
             .map_err(|e| {
                 tr_format!(
                     "无法加载精灵图 {}: {e}",
@@ -65,7 +102,7 @@ impl SkinAtlas {
                     png_path.display()
                 )
             })?
-            .to_rgba8();
+            .into_rgba8();
         let (width, height) = img.dimensions();
         let meta = match meta_path {
             Some(path) => {
@@ -82,7 +119,7 @@ impl SkinAtlas {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if ext == "json" {
+                let meta = if ext == "json" {
                     SpriteSheetMeta::from_json_str(&raw).map_err(|e| {
                         tr_format!(
                             "JSON 帧配置解析失败: {e}",
@@ -98,7 +135,17 @@ impl SkinAtlas {
                             "Could not parse TOML frame data: {e}"
                         )
                     })?
+                };
+                let (w, h) = (meta.sheet_width, meta.sheet_height);
+                if (w, h) != (width, height) {
+                    return Err(tr_format!(
+                        "精灵图配置 {} 声明的尺寸为 {w}×{h}，实际 PNG 尺寸为 {width}×{height}",
+                        "設定 {} のサイズは {w}×{h} ですが、PNG の実際のサイズは {width}×{height} です",
+                        "Sprite metadata {} specifies {w}×{h}, but the PNG is {width}×{height}",
+                        path.display()
+                    ));
                 }
+                meta
             }
             None => {
                 let mut m = SpriteSheetMeta::builtin_default();
@@ -116,11 +163,18 @@ impl SkinAtlas {
     }
 }
 
-/// 猫咪外观渲染来源：默认使用丝滑的实时 3D 骨骼矢量贴纸猫，也支持外部 PNG 精灵图
+/// 内置矢量、外部 PNG 精灵图或三渲二模型。
 #[derive(Debug, Clone)]
 pub enum SkinSource {
     ProceduralVector,
-    ExternalSprite(SkinAtlas),
+    ExternalSprite(Box<SkinAtlas>),
+    Cel(Box<CelModel>),
+}
+
+enum RenderSkin {
+    Builtin,
+    Atlas(SpriteSheetMeta),
+    Cel(Box<CelRig>),
 }
 
 #[repr(C)]
@@ -128,7 +182,9 @@ pub enum SkinSource {
 struct ScreenUniform {
     viewport_logical: [f32; 2],
     premultiplied: u32,
-    _pad: u32,
+    scale_factor: f32,
+    origin_logical: [f32; 2],
+    _pad: [f32; 2],
 }
 
 #[repr(C)]
@@ -138,7 +194,7 @@ struct SpriteUniform {
     size_logical: [f32; 2],
     uv_rect: [f32; 4],
     flip_x: u32,
-    _pad0: u32,
+    opacity: f32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -151,8 +207,7 @@ struct DotUniform {
     stroke_width: f32,
     fill_rgba: [f32; 4],
     stroke_rgba: [f32; 4],
-    scale_factor: f32,
-    premultiplied: u32,
+    _pad: [u32; 2],
     style_mode: u32,
     alpha: f32,
 }
@@ -160,6 +215,8 @@ struct DotUniform {
 /// 100% 跨平台 wgpu 透明叠加渲染器（实时 3D 骨骼矢量贴纸猫 + 智能/高对比度 SDF 定位圆点 + 点击涟漪）
 pub struct CatRenderer<'window> {
     surface: wgpu::Surface<'window>,
+    #[cfg(target_os = "macos")]
+    desktop: desktop::Desktop<'window>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -176,6 +233,8 @@ pub struct CatRenderer<'window> {
     sprite_sampler_linear: wgpu::Sampler,
     sprite_sampler_nearest: wgpu::Sampler,
     sprite_pipeline: wgpu::RenderPipeline,
+    trail: Trail,
+    trail_gpu: Option<TrailGpu>,
 
     dot_buf: wgpu::Buffer,
     dot_bind_group: wgpu::BindGroup,
@@ -184,7 +243,7 @@ pub struct CatRenderer<'window> {
 
     rig: ProceduralCatRig,
     safe_area: SafeArea,
-    external_meta: Option<SpriteSheetMeta>,
+    skin: RenderSkin,
 }
 
 // Alpha support is per surface AND adapter. Auto may resolve to Opaque;
@@ -219,7 +278,15 @@ fn transparent_device(
     surface: &wgpu::Surface<'_>,
     width_px: u32,
     height_px: u32,
-) -> Result<(wgpu::Device, wgpu::Queue, wgpu::SurfaceConfiguration), String> {
+) -> Result<
+    (
+        wgpu::Adapter,
+        wgpu::Device,
+        wgpu::Queue,
+        wgpu::SurfaceConfiguration,
+    ),
+    String,
+> {
     // Keep the low-power preference among viable devices. A laptop's
     // integrated GPU may expose only Opaque while its other GPU works.
     let mut adapters = instance.enumerate_adapters(wgpu::Backends::all());
@@ -263,7 +330,7 @@ fn transparent_device(
                     view_formats: vec![],
                     desired_maximum_frame_latency: 1,
                 };
-                return Ok((device, queue, config));
+                return Ok((adapter, device, queue, config));
             }
             Err(err) => {
                 warn!(gpu = %info.name, %err, "{}", tr!(
@@ -305,7 +372,8 @@ impl<'window> CatRenderer<'window> {
         scale_factor: f32,
         load_skin: impl FnOnce() -> SkinSource,
     ) -> Result<Self, String> {
-        let (device, queue, config) = transparent_device(instance, &surface, width_px, height_px)?;
+        let (_adapter, device, queue, config) =
+            transparent_device(instance, &surface, width_px, height_px)?;
         let format = config.format;
         let alpha_mode = config.alpha_mode;
         let premultiplied = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
@@ -336,12 +404,7 @@ impl<'window> CatRenderer<'window> {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let sprite_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sprite-uniform"),
-            size: std::mem::size_of::<SpriteUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let sprite_buf = sprite_buffer(&device);
         let dot_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dot-uniform"),
             size: std::mem::size_of::<DotUniform>() as u64,
@@ -466,7 +529,7 @@ impl<'window> CatRenderer<'window> {
             ..Default::default()
         });
 
-        let (sprite_texture, sprite_bind_group, external_meta) = create_skin_resources(
+        let (sprite_texture, sprite_bind_group, skin) = create_skin_resources(
             &device,
             &queue,
             &sprite_bind_group_layout,
@@ -546,6 +609,8 @@ impl<'window> CatRenderer<'window> {
 
         let renderer = Self {
             surface,
+            #[cfg(target_os = "macos")]
+            desktop: desktop::Desktop::new(instance.clone(), _adapter),
             device,
             queue,
             config,
@@ -560,13 +625,15 @@ impl<'window> CatRenderer<'window> {
             sprite_sampler_linear,
             sprite_sampler_nearest,
             sprite_pipeline,
+            trail: Trail::default(),
+            trail_gpu: None,
             dot_buf,
             dot_bind_group,
             ripples,
             dot_pipeline,
             rig: ProceduralCatRig::new(),
             safe_area: SafeArea::default(),
-            external_meta,
+            skin,
         };
         renderer.upload_screen_uniform();
         Ok(renderer)
@@ -604,6 +671,7 @@ impl<'window> CatRenderer<'window> {
     pub fn reset_motion(&mut self) {
         self.rig.reset_motion();
         self.safe_area.reset_motion();
+        self.trail = Trail::default();
     }
 
     pub fn reload_skin(&mut self, skin: SkinSource) {
@@ -618,10 +686,8 @@ impl<'window> CatRenderer<'window> {
         );
         self.sprite_texture = tex;
         self.sprite_bind_group = bg;
-        if self.external_meta.is_some() != meta.is_some() {
-            self.reset_motion();
-        }
-        self.external_meta = meta;
+        self.reset_motion();
+        self.skin = meta;
     }
 
     pub fn viewport_logical(&self) -> (f32, f32) {
@@ -633,10 +699,16 @@ impl<'window> CatRenderer<'window> {
 
     fn upload_screen_uniform(&self) {
         let (vw, vh) = self.viewport_logical();
+        self.upload_view([0.; 2], [vw, vh], self.scale_factor);
+    }
+
+    fn upload_view(&self, origin: [f32; 2], viewport: [f32; 2], scale_factor: f32) {
         let u = ScreenUniform {
-            viewport_logical: [vw, vh],
+            viewport_logical: viewport,
             premultiplied: u32::from(self.premultiplied),
-            _pad: 0,
+            scale_factor,
+            origin_logical: origin,
+            _pad: [0.; 2],
         };
         self.queue
             .write_buffer(&self.screen_buf, 0, bytemuck::bytes_of(&u));
@@ -649,15 +721,17 @@ impl<'window> CatRenderer<'window> {
         dot_style: &DotStyle,
         cat_scale: f32,
     ) -> Result<(), wgpu::SurfaceError> {
+        #[cfg(not(target_os = "macos"))]
         let frame = self.surface.get_current_texture()?;
         let scale = if cat_scale.is_finite() {
             cat_scale.clamp(0.35, 3.0)
         } else {
             1.0
         };
+        let mut sprite_u = SpriteUniform::zeroed();
         if state.has_cursor && state.show_cat {
-            let mut sprite_u = SpriteUniform::zeroed();
-            let bounds = if let Some(meta) = &self.external_meta {
+            sprite_u.opacity = 1.;
+            let bounds = if let RenderSkin::Atlas(meta) = &self.skin {
                 let uv = meta.resolve_state(state);
                 sprite_u.uv_rect = [uv.u0, uv.v0, uv.u1, uv.v1];
                 sprite_u.flip_x = u32::from(uv.flip_x);
@@ -666,26 +740,12 @@ impl<'window> CatRenderer<'window> {
                     height: meta.frame_height,
                 }
             } else {
-                let (rgba, bounds) = self.rig.render_scaled(state, scale);
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.sprite_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    rgba,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * RIG_TEX_SIZE),
-                        rows_per_image: Some(RIG_TEX_SIZE),
-                    },
-                    wgpu::Extent3d {
-                        width: RIG_TEX_SIZE,
-                        height: RIG_TEX_SIZE,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                let (rgba, bounds) = if let RenderSkin::Cel(cel) = &mut self.skin {
+                    cel.render(state, false)
+                } else {
+                    self.rig.render_scaled(state, scale)
+                };
+                write_sprite(&self.queue, &self.sprite_texture, rgba);
                 sprite_u.uv_rect = [0.0, 0.0, 1.0, 1.0];
                 bounds
             };
@@ -694,6 +754,30 @@ impl<'window> CatRenderer<'window> {
                     .place(self.viewport_logical(), state, scale, bounds);
             self.queue
                 .write_buffer(&self.sprite_buf, 0, bytemuck::bytes_of(&sprite_u));
+            if let RenderSkin::Cel(cel) = &self.skin
+                && cel.footprints()
+            {
+                self.trail.update(
+                    state,
+                    sprite_u.center_logical,
+                    sprite_u.size_logical,
+                    |left, phase| cel.foot_contact(left, phase, state),
+                );
+                if self.trail.len() > 0 {
+                    let gpu = self.trail_gpu.get_or_insert_with(|| {
+                        TrailGpu::new(
+                            &self.device,
+                            &self.queue,
+                            &self.sprite_bind_group_layout,
+                            &self.sprite_sampler_linear,
+                            self.config.format,
+                        )
+                    });
+                    gpu.upload(&self.queue, &self.trail);
+                }
+            }
+        } else {
+            self.trail = Trail::default();
         }
 
         let dot_mode_u = match state.dot_mode {
@@ -707,8 +791,7 @@ impl<'window> CatRenderer<'window> {
             stroke_width: dot_style.stroke_width.max(0.0),
             fill_rgba: dot_style.fill_rgba,
             stroke_rgba: dot_style.stroke_rgba,
-            scale_factor: self.scale_factor,
-            premultiplied: u32::from(self.premultiplied),
+            _pad: [0; 2],
             style_mode: dot_mode_u,
             alpha: state.dot_alpha,
         };
@@ -726,8 +809,7 @@ impl<'window> CatRenderer<'window> {
                 stroke_width: 0.5 + 2.5 * fade,
                 fill_rgba: [0.0, 0.0, 0.0, 0.07],
                 stroke_rgba: [0.965, 0.965, 0.953, 1.0],
-                scale_factor: self.scale_factor,
-                premultiplied: u32::from(self.premultiplied),
+                _pad: [0; 2],
                 style_mode: 2,
                 alpha: fade,
             };
@@ -735,8 +817,13 @@ impl<'window> CatRenderer<'window> {
                 .write_buffer(buf, 0, bytemuck::bytes_of(&ripple_u));
         }
 
-        self.present(frame, Some(state));
-        Ok(())
+        #[cfg(target_os = "macos")]
+        return self.present_desktop(state, &sprite_u, &dot_u, scale);
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.present(frame, Some(state));
+            Ok(())
+        }
     }
 
     /// Prime the swap chain while the Windows overlay is still hidden.
@@ -791,6 +878,13 @@ impl<'window> CatRenderer<'window> {
                 pass.set_bind_group(2, &self.dot_bind_group, &[]);
                 if state.show_cat {
                     pass.set_pipeline(&self.sprite_pipeline);
+                    if let Some(gpu) = &self.trail_gpu
+                        && self.trail.len() > 0
+                    {
+                        pass.set_bind_group(1, &gpu.group, &[]);
+                        pass.draw(0..4, 0..gpu.instances);
+                        pass.set_bind_group(1, &self.sprite_bind_group, &[]);
+                    }
                     pass.draw(0..4, 0..1);
                 }
 
@@ -807,6 +901,79 @@ impl<'window> CatRenderer<'window> {
     }
 }
 
+fn sprite_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sprite-uniform"),
+        size: std::mem::size_of::<[SpriteUniform; footprints::CAPACITY]>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn sprite_texture(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    output: wgpu::TextureFormat,
+    (width, height): (u32, u32),
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    // Native overlays commonly expose non-sRGB surfaces. Match the input
+    // transfer function so the shader does not darken amber eyes and tabby fur.
+    let format = if output.is_srgb() {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cat-sprite-texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sprite-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (texture, group)
+}
+
+fn write_sprite(queue: &wgpu::Queue, texture: &wgpu::Texture, rgba: &[u8]) {
+    queue.write_texture(
+        texture.as_image_copy(),
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * texture.width()),
+            rows_per_image: Some(texture.height()),
+        },
+        texture.size(),
+    );
+}
+
 fn create_skin_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -815,110 +982,49 @@ fn create_skin_resources(
     (sampler_linear, sampler_nearest): (&wgpu::Sampler, &wgpu::Sampler),
     output: wgpu::TextureFormat,
     skin: SkinSource,
-) -> (wgpu::Texture, wgpu::BindGroup, Option<SpriteSheetMeta>) {
-    // Native overlays commonly expose non-sRGB surfaces. Match the input
-    // transfer function so the shader does not darken amber eyes and tabby fur.
-    let format = if output.is_srgb() {
-        wgpu::TextureFormat::Rgba8UnormSrgb
-    } else {
-        wgpu::TextureFormat::Rgba8Unorm
+) -> (wgpu::Texture, wgpu::BindGroup, RenderSkin) {
+    let rig = || {
+        sprite_texture(
+            device,
+            layout,
+            sprite_buf,
+            sampler_linear,
+            output,
+            (RIG_TEX_SIZE, RIG_TEX_SIZE),
+        )
     };
-    match skin {
-        SkinSource::ProceduralVector => {
-            let size = wgpu::Extent3d {
-                width: RIG_TEX_SIZE,
-                height: RIG_TEX_SIZE,
-                depth_or_array_layers: 1,
-            };
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("cat-procedural-rig-texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sprite-bg-vector"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: sprite_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(sampler_linear),
-                    },
-                ],
-            });
-            (texture, bg, None)
-        }
+    let ((texture, group), active) = match skin {
+        SkinSource::ProceduralVector => (rig(), RenderSkin::Builtin),
+        SkinSource::Cel(model) => (rig(), RenderSkin::Cel(Box::new(CelRig::new(*model)))),
         SkinSource::ExternalSprite(atlas) => {
-            let size = wgpu::Extent3d {
-                width: atlas.width.max(1),
-                height: atlas.height.max(1),
-                depth_or_array_layers: 1,
-            };
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("cat-external-sprite-texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &atlas.rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * atlas.width.max(1)),
-                    rows_per_image: Some(atlas.height.max(1)),
-                },
-                size,
-            );
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sprite-bg-external"),
+            let sprite = sprite_texture(
+                device,
                 layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: sprite_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(sampler_nearest),
-                    },
-                ],
-            });
-            (texture, bg, Some(atlas.meta))
+                sprite_buf,
+                sampler_nearest,
+                output,
+                (atlas.width.max(1), atlas.height.max(1)),
+            );
+            write_sprite(queue, &sprite.0, &atlas.rgba);
+            (sprite, RenderSkin::Atlas(atlas.meta))
         }
-    }
+    };
+    (texture, group, active)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atlas_limits_apply_to_each_axis_and_to_the_total_pixel_count() {
+        for (width, height) in [(8192, 2048), (2048, 8192), (4096, 4096)] {
+            assert!(SkinAtlas::valid_dimensions(width, height));
+        }
+        for (width, height) in [(8193, 1), (1, 8193), (4096, 4097), (8192, 2049), (0, 1)] {
+            assert!(!SkinAtlas::valid_dimensions(width, height));
+        }
+    }
     use cat_core::{CatCoat, CatWorld, GlobalInput, PhysicsParams};
 
     fn caps(modes: Vec<wgpu::CompositeAlphaMode>) -> wgpu::SurfaceCapabilities {

@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::{
     Arc,
@@ -37,7 +37,7 @@ use wayland_client::{
     protocol::{wl_output, wl_surface},
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, activate_skin};
 use crate::platform::mouse::{self, Buttons, NOTCH};
 use crate::tray::{TrayCommand, TrayController};
 
@@ -651,8 +651,10 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
             })?
     };
 
-    let base_dir = config_path.as_deref().and_then(Path::parent);
-    let skin = config.load_skin(base_dir);
+    let mut world = CatWorld::new(config.to_physics_params());
+    world.show_cat = config.display.show_cat;
+    world.dot_mode = config.resolved_dot_mode();
+    let skin = config.load_skin(&mut world, config_path.as_deref());
     let phys_w = app.width.saturating_mul(app.scale_factor as u32).max(1);
     let phys_h = app.height.saturating_mul(app.scale_factor as u32).max(1);
     let mut renderer = CatRenderer::new(
@@ -664,10 +666,6 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
         skin,
     )?;
 
-    let mut world = CatWorld::new(config.to_physics_params());
-    world.show_cat = config.display.show_cat;
-    world.dot_mode = config.resolved_dot_mode();
-    world.coat = config.resolved_coat();
     let mut dot_style: DotStyle = config.to_dot_style();
 
     let mut hypr_ipc = match HyprlandIpc::from_env() {
@@ -696,21 +694,17 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
     let stop_flag = Arc::new(AtomicBool::new(false));
     spawn_evdev_listener(ev_tx, Arc::clone(&stop_flag));
 
-    let tray = TrayController::try_new(
-        world.coat,
-        world.dot_mode,
-        world.params.cat_scale,
-        config.display.language,
-    );
+    let mut tray =
+        TrayController::try_new(world.coat, world.dot_mode, world.params.cat_scale, &config);
     let mut last_tick = Instant::now();
     let mut last_size = (phys_w, phys_h, app.scale_factor);
 
     info!(
         "{}",
         tr!(
-            "cat-cursor Hyprland 覆盖层已启动（Ctrl+C 或托盘退出）",
-            "cat-cursor の Hyprland オーバーレイを起動しました（Ctrl+C またはトレイから終了）",
-            "Started the cat-cursor Hyprland overlay. Press Ctrl+C or use the tray menu to quit"
+            "Custom Cursor Hyprland 覆盖层已启动（Ctrl+C 或托盘退出）",
+            "Custom Cursor の Hyprland オーバーレイを起動しました（Ctrl+C またはトレイから終了）",
+            "Started the Custom Cursor Hyprland overlay. Press Ctrl+C or use the tray menu to quit"
         )
     );
 
@@ -749,13 +743,17 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
         }
 
         // 处理托盘菜单事件
-        for cmd in tray.poll_commands() {
+        for cmd in tray.poll_commands(&config, &mut config_path, &mut world) {
             match cmd {
-                TrayCommand::ToggleCat => world.show_cat = !world.show_cat,
+                TrayCommand::ToggleCat => {
+                    world.show_cat = !world.show_cat;
+                    tray.set_visible(world.show_cat);
+                }
                 TrayCommand::Preview(input) => world.push_input(input),
                 TrayCommand::SetLanguage(language) => {
                     config.set_language(language, &mut config_path);
                     tray.set_active_language(language, world.params.cat_scale);
+                    tray.sync_skin(&config);
                 }
                 TrayCommand::SetScale(scale) => {
                     let active = config.set_scale(scale, &mut config_path);
@@ -776,9 +774,12 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     );
                 }
                 TrayCommand::SetCoat(coat) => {
-                    world.coat = coat;
-                    renderer.reload_skin(SkinSource::ProceduralVector);
-                    tray.set_active_coat(coat);
+                    renderer.reload_skin(activate_skin(
+                        &mut world,
+                        coat,
+                        SkinSource::ProceduralVector,
+                    ));
+                    tray.use_temporary_coat(&mut config, coat);
                     info!(
                         coat = coat.id(),
                         "{}",
@@ -797,13 +798,13 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     world.set_scale(world.params.cat_scale);
                     world.show_cat = config.display.show_cat;
                     world.dot_mode = config.resolved_dot_mode();
-                    world.coat = config.resolved_coat();
                     dot_style = config.to_dot_style();
-                    let base_dir = config_path.as_deref().and_then(Path::parent);
-                    renderer.reload_skin(config.load_skin(base_dir));
+                    renderer.reload_skin(config.load_skin(&mut world, config_path.as_deref()));
+                    tray.set_visible(world.show_cat);
                     tray.set_active_coat(world.coat);
                     tray.set_active_dot_mode(world.dot_mode);
                     tray.set_active_language(config.display.language, world.params.cat_scale);
+                    tray.sync_skin(&config);
                 }
                 TrayCommand::Quit => app.exit = true,
             }

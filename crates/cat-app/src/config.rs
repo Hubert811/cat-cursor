@@ -2,8 +2,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::skins::{self, Skin};
 use cat_core::i18n::{Language, set_locale};
-use cat_core::{CatCoat, DotMode, PhysicsParams, tr};
+use cat_core::{CatCoat, CatWorld, DotMode, PhysicsParams, tr};
 use cat_render::{DotStyle, SkinAtlas, SkinSource};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -18,6 +19,10 @@ pub struct AppConfig {
     pub cat: CatSectionConfig,
     #[serde(default)]
     pub skin: SkinConfig,
+    #[serde(default)]
+    pub skin_scales: std::collections::BTreeMap<String, f32>,
+    #[serde(skip)]
+    pub current: Option<Skin>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +104,10 @@ impl Default for CatSectionConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkinConfig {
+    #[serde(default)]
+    pub active: String,
+    #[serde(default)]
+    pub manifest: String,
     #[serde(default = "default_preset")]
     pub preset: String,
     #[serde(default)]
@@ -110,6 +119,8 @@ pub struct SkinConfig {
 impl Default for SkinConfig {
     fn default() -> Self {
         Self {
+            active: String::new(),
+            manifest: String::new(),
             preset: default_preset(),
             sprite_png: String::new(),
             sprite_meta: String::new(),
@@ -136,7 +147,7 @@ const fn default_dot_stroke_rgba() -> [f32; 4] {
     [0.0, 0.0, 0.0, 1.0]
 }
 fn default_preset() -> String {
-    "black".to_string()
+    CatCoat::default().id().to_owned()
 }
 
 fn normalized_scale(scale: f32) -> f32 {
@@ -148,7 +159,7 @@ fn normalized_scale(scale: f32) -> f32 {
 }
 
 impl AppConfig {
-    fn user_config_path() -> Option<PathBuf> {
+    pub fn user_config_path() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         let dir = PathBuf::from(std::env::var_os("APPDATA")?);
         #[cfg(not(target_os = "windows"))]
@@ -170,13 +181,15 @@ impl AppConfig {
             .map(Path::to_path_buf)
             .or_else(Self::resolve_default_path);
         let Some(cfg_path) = path else {
-            set_locale(Language::Auto.resolve());
+            let locale = Language::Auto.resolve();
+            set_locale(locale);
             info!(
                 "{}",
-                tr!(
-                    "未发现 config.toml，使用默认配置运行（小黑猫矢量皮肤，定位圆点关闭）",
-                    "config.toml が見つからないため、初期設定を使用します（黒猫、カーソルの目印はオフ）",
-                    "No config.toml found. Using defaults (black cat, pointer dot off)."
+                cat_core::tr_format!(
+                    "未发现 config.toml，使用默认皮肤{}，定位圆点关闭",
+                    "config.toml が見つからないため、初期スキンの{}を使用し、カーソルの目印をオフにします",
+                    "No config.toml found. Using {} with the pointer dot off.",
+                    CatCoat::default().localized_name(locale)
                 )
             );
             return (Self::default(), None);
@@ -186,6 +199,9 @@ impl AppConfig {
                 Ok(mut parsed) => {
                     set_locale(parsed.display.language.resolve());
                     parsed.cat.scale = normalized_scale(parsed.cat.scale);
+                    if let Err(err) = parsed.resolve_skin(cfg_path.parent()) {
+                        warn!(%err, "Could not load CC skin, using preset");
+                    }
                     info!(path = %cfg_path.display(), "{}", tr!(
                         "已加载配置文件",
                         "設定ファイルを読み込みました",
@@ -215,11 +231,55 @@ impl AppConfig {
         }
     }
 
+    fn resolve_skin(&mut self, base: Option<&Path>) -> skins::Result<()> {
+        let key = self.skin.active.as_str();
+        let skin = if let Some(id) = key.strip_prefix("builtin:") {
+            self.skin.preset = id.into();
+            self.skin.sprite_png.clear();
+            return Ok(());
+        } else if !key.is_empty() {
+            self.skin.sprite_png.clear();
+            skins::list(&skins::home()?)
+                .remove(key)
+                .ok_or_else(|| format!("Skin not installed: {key}"))?
+        } else if !self.skin.manifest.is_empty() {
+            let path = resolve_relative(&self.skin.manifest, base);
+            if path.file_name().is_none_or(|n| n != "skin.json") {
+                return Err("Expected skin.json".into());
+            }
+            Skin::read(path.parent().ok_or("No skin directory")?)?
+        } else {
+            return Ok(());
+        };
+        let m = &skin.meta;
+        [self.cat.offset_x, self.cat.offset_y] = m.anchor;
+        self.cat.scale = normalized_scale(self.skin_scales.get(&m.id).copied().unwrap_or(m.scale));
+        self.dot = m.dot.clone();
+        self.display.show_dot = None;
+        self.current = Some(skin);
+        Ok(())
+    }
+
+    pub fn select(path: &mut Option<PathBuf>, id: &str) -> skins::Result<()> {
+        let target = path
+            .clone()
+            .or_else(Self::resolve_default_path)
+            .or_else(Self::user_config_path)
+            .ok_or("No settings directory")?;
+        save_setting(&target, "skin", "active", &toml_edit::value(id).to_string())?;
+        *path = Some(target);
+        Ok(())
+    }
+
     /// 先在本次会话应用大小，保存失败时不影响当前动画。
     pub fn set_scale(&mut self, scale: f32, path: &mut Option<PathBuf>) -> f32 {
         self.cat.scale = normalized_scale(scale);
         // 先按 f32 的有效精度格式化，避免直接扩展为 f64 写出精度噪声。
-        Self::persist(path, "cat", "scale", &format!("{:?}", self.cat.scale));
+        let (section, key) = self
+            .current
+            .as_ref()
+            .map_or(("cat", "scale"), |s| ("skin_scales", s.meta.id.as_str()));
+        Self::persist(path, section, key, &format!("{:?}", self.cat.scale));
         self.cat.scale
     }
 
@@ -293,7 +353,23 @@ impl AppConfig {
         }
     }
 
-    pub fn load_skin(&self, base_dir: Option<&Path>) -> SkinSource {
+    pub fn load_skin(&self, world: &mut CatWorld, config_path: Option<&Path>) -> SkinSource {
+        if let Some(skin) = &self.current {
+            match skin.design() {
+                Ok(source) => {
+                    info!(skin=%skin.meta.id,version=%skin.meta.version,mode=?skin.meta.mode, movement=?skin.meta.movement, "CC skin");
+                    let source = activate_skin(world, self.resolved_coat(), source);
+                    world.set_movement(skin.meta.movement);
+                    return source;
+                }
+                Err(err) => warn!(%err,"Could not load skin design"),
+            }
+        }
+        let skin = self.read_skin(config_path.and_then(Path::parent));
+        activate_skin(world, self.resolved_coat(), skin)
+    }
+
+    fn read_skin(&self, base_dir: Option<&Path>) -> SkinSource {
         let png = self.skin.sprite_png.trim();
         if png.is_empty() {
             return SkinSource::ProceduralVector;
@@ -308,11 +384,11 @@ impl AppConfig {
         match SkinAtlas::load_from_files(&png_path, meta_path.as_deref()) {
             Ok(atlas) => {
                 info!(path = %png_path.display(), "{}", tr!(
-                    "已加载自定义外部猫咪精灵图",
-                    "猫のカスタムスプライトを読み込みました",
-                    "Loaded the custom cat sprite."
+                    "已加载自定义角色精灵图",
+                    "カスタムキャラクターのスプライトを読み込みました",
+                    "Loaded the custom character sprite."
                 ));
-                SkinSource::ExternalSprite(atlas)
+                SkinSource::ExternalSprite(Box::new(atlas))
             }
             Err(err) => {
                 warn!(%err, "{}", tr!(
@@ -324,6 +400,18 @@ impl AppConfig {
             }
         }
     }
+}
+
+/// 从渲染器即将使用的同一份图集中安装行为。切换内置皮肤和加载失败也要清空旧规则。
+pub fn activate_skin(world: &mut CatWorld, coat: CatCoat, skin: SkinSource) -> SkinSource {
+    world.coat = coat;
+    world.set_movement(Default::default());
+    world.set_behavior(match &skin {
+        SkinSource::ProceduralVector => None,
+        SkinSource::ExternalSprite(atlas) => atlas.meta.behavior.clone(),
+        SkinSource::Cel(model) => model.behavior.clone(),
+    });
+    skin
 }
 
 /// 重新读取最新配置，只替换已有值的字节范围，缺少字段时用 TOML 编辑器补齐。
@@ -404,6 +492,259 @@ fn resolve_relative(raw: &str, base_dir: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A 2×1 RGBA PNG, with one red and one blue pixel.
+    const SHEET: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 14, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0,
+        66, 255, 1, 15, 249, 3, 253, 133, 17, 153, 118, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+        130,
+    ];
+    const IDLE: &str = r#"
+        sheet_width = 2
+        sheet_height = 1
+        frame_width = 1
+        frame_height = 1
+        [animations.idle]
+        row = 0
+        frames = 1
+        fps = 1
+    "#;
+
+    #[test]
+    fn character_example_galleon_uses_real_frames_for_retreat_and_double_click() {
+        use cat_core::{GlobalInput, MouseButton};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/galleon/config.toml");
+        let (config, path) = AppConfig::load(Some(&path));
+        let mut world = CatWorld::new(config.to_physics_params());
+        let SkinSource::ExternalSprite(atlas) = config.load_skin(&mut world, path.as_deref())
+        else {
+            panic!("Galleon failed to load");
+        };
+        let meta = &atlas.meta;
+        let wait_for = |world: &mut CatWorld, clip: &str| {
+            let spec = &meta.animations[clip];
+            for _ in 0..240 {
+                world.step(1. / 60.);
+                let uv = meta.resolve_state(&world.snapshot());
+                let x = (uv.u0 * atlas.width as f32).round() as u32;
+                let y = (uv.v0 * atlas.height as f32).round() as u32;
+                if y != spec.row * meta.frame_height
+                    || !(spec.col_start..spec.col_start + spec.frames)
+                        .contains(&(x / meta.frame_width))
+                {
+                    continue;
+                }
+                let visible = (y..y + meta.frame_height).any(|row| {
+                    let start = ((row * atlas.width + x) * 4) as usize;
+                    atlas.rgba[start..start + meta.frame_width as usize * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] != 0)
+                });
+                assert!(visible, "empty {clip} frame at {x}, {y}");
+                return;
+            }
+            panic!("did not reach {clip}");
+        };
+        world.push_input(GlobalInput::PointerMove { x: 300., y: 300. });
+        wait_for(&mut world, "probe");
+        wait_for(&mut world, "backstep");
+        for _ in 0..2 {
+            world.push_input(GlobalInput::MouseDown(MouseButton::Left));
+            world.push_input(GlobalInput::MouseUp(MouseButton::Left));
+            world.step(0.1);
+        }
+        for clip in ["idle", "grin", "dance", "blink"] {
+            wait_for(&mut world, clip);
+        }
+        world.push_input(GlobalInput::MouseDown(MouseButton::Right));
+        world.push_input(GlobalInput::MouseUp(MouseButton::Right));
+        for _ in 0..10 {
+            world.step(1. / 60.);
+        }
+        // Galleon takes a beat to register a click before smiling.
+        let state = world.snapshot();
+        let frame = meta.resolve_state(&state);
+        let row = (frame.v0 * atlas.height as f32).round() as u32 / meta.frame_height;
+        assert_eq!(row, meta.animations["idle"].row);
+        wait_for(&mut world, "grin");
+    }
+
+    #[test]
+    fn galleon_shakes_keep_the_normal_sprite_pose() {
+        use cat_core::{CatAction, GlobalInput};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/galleon/config.toml");
+        let (config, _) = AppConfig::load(Some(&path));
+        let SkinSource::ExternalSprite(atlas) = config.current.as_ref().unwrap().design().unwrap()
+        else {
+            panic!("expected Galleon's sprite skin");
+        };
+        let meta = &atlas.meta;
+        for (right, left, ticks, action) in [
+            (440., 200., 2, CatAction::SpinFall),
+            (360., 260., 14, CatAction::Purr360),
+        ] {
+            let mut world = CatWorld::new(config.to_physics_params());
+            world.set_behavior(meta.behavior.clone());
+            world.push_input(GlobalInput::PointerMove { x: 300., y: 300. });
+            for i in 0..7 {
+                let x = if i % 2 == 0 { right } else { left };
+                world.push_input(GlobalInput::PointerMove { x, y: 300. });
+                for _ in 0..ticks {
+                    world.step(1. / 60.);
+                }
+            }
+            let state = world.snapshot();
+            assert_eq!(state.action, action);
+            assert!(state.reaction.is_none());
+            let frame = meta.resolve_state(&state);
+            let row = (frame.v0 * atlas.height as f32).round() as u32 / meta.frame_height;
+            assert_eq!(row, meta.animations["shake"].row);
+        }
+    }
+
+    #[test]
+    fn character_example_guide_merges_the_sheet_and_behavior_into_a_working_skin() {
+        use cat_core::{GlobalInput, MouseButton, SpriteSheetMeta};
+
+        let guide = include_str!("../../../CHARACTER.md");
+        let mut sheet = serde_json::Map::new();
+        for block in guide.split("```json").skip(1) {
+            let (raw, _) = block.split_once("```").unwrap();
+            let fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(raw).unwrap();
+            if fields.contains_key("animations") || fields.contains_key("behavior") {
+                sheet.extend(fields);
+            }
+        }
+        let meta = SpriteSheetMeta::from_json_str(&serde_json::to_string(&sheet).unwrap()).unwrap();
+        let mut world = CatWorld::new(PhysicsParams::default());
+        world.set_behavior(meta.behavior);
+        world.push_input(GlobalInput::PointerMove { x: 300., y: 300. });
+        assert_eq!(world.mood(), "悠闲");
+        for expected in ["已对焦", "兴奋"] {
+            world.push_input(GlobalInput::MouseDown(MouseButton::Left));
+            world.push_input(GlobalInput::MouseUp(MouseButton::Left));
+            world.step(0.1);
+            assert_eq!(world.mood(), expected);
+        }
+        assert!(world.snapshot().reaction.is_some());
+    }
+
+    #[test]
+    fn explicit_sheet_dimensions_must_match_png_but_metadata_is_still_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("sprite.png");
+        let meta = dir.path().join("sprite.toml");
+        fs::write(&png, SHEET).unwrap();
+        let legacy = SkinAtlas::load_from_files(&png, None).unwrap();
+        assert_eq!((legacy.meta.sheet_width, legacy.meta.sheet_height), (2, 1));
+        for (key, value, size) in [
+            ("sheet_width = 2", "sheet_width = 1", "1×1"),
+            ("sheet_height = 1", "sheet_height = 3", "2×3"),
+        ] {
+            fs::write(&meta, IDLE.replace(key, value)).unwrap();
+            let err = SkinAtlas::load_from_files(&png, Some(&meta)).unwrap_err();
+            assert!(err.contains("2×1") && err.contains(size), "{err}");
+        }
+        fs::write(&meta, IDLE).unwrap();
+        assert!(SkinAtlas::load_from_files(&png, Some(&meta)).is_ok());
+    }
+
+    #[test]
+    fn skin_reload_and_tray_switch_replace_rules_and_cancel_active_reactions() {
+        use cat_core::{GlobalInput, MouseButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let meta = dir.path().join("sprite.json");
+        fs::write(dir.path().join("sprite.png"), SHEET).unwrap();
+        fs::write(
+            &meta,
+            r#"{
+                "sheet_width":2,"sheet_height":1,"frame_width":1,"frame_height":1,
+                "animations":{
+                    "idle":{"row":0,"frames":1,"fps":1},
+                    "smile":{"row":0,"col_start":1,"frames":1,"fps":1}
+                },
+                "behavior":{"initial_mood":"quiet","rules":[{
+                    "on":"click_left","set_mood":"happy","play":[{"clip":"smile","seconds":1.0}]
+                }]}
+            }"#,
+        )
+        .unwrap();
+        let config: AppConfig =
+            toml::from_str("[skin]\nsprite_png='sprite.png'\nsprite_meta='sprite.json'").unwrap();
+        let mut world = CatWorld::new(config.to_physics_params());
+        world.push_input(GlobalInput::PointerMove { x: 50., y: 50. });
+        let react = |world: &mut CatWorld| {
+            let SkinSource::ExternalSprite(atlas) = config.load_skin(world, Some(&path)) else {
+                panic!("valid character failed to load");
+            };
+            assert_eq!(world.mood(), "quiet");
+            world.push_input(GlobalInput::MouseDown(MouseButton::Left));
+            world.push_input(GlobalInput::MouseUp(MouseButton::Left));
+            world.step(0.016);
+            assert_eq!(world.mood(), "happy");
+            assert_eq!(atlas.meta.resolve_state(&world.snapshot()).u0, 0.5);
+        };
+        let cleared = |world: &CatWorld| {
+            assert_eq!(world.mood(), "calm");
+            assert!(world.snapshot().reaction.is_none());
+        };
+
+        react(&mut world);
+        activate_skin(&mut world, CatCoat::Orange, SkinSource::ProceduralVector);
+        assert_eq!(world.coat, CatCoat::Orange);
+        cleared(&world);
+
+        react(&mut world);
+        let mut legacy = config.clone();
+        legacy.skin.sprite_meta = "sprite.toml".into();
+        fs::write(dir.path().join("sprite.toml"), IDLE).unwrap();
+        assert!(matches!(
+            legacy.load_skin(&mut world, Some(&path)),
+            SkinSource::ExternalSprite(_)
+        ));
+        cleared(&world);
+
+        react(&mut world);
+        fs::remove_file(&meta).unwrap();
+        assert!(matches!(
+            config.load_skin(&mut world, Some(&path)),
+            SkinSource::ProceduralVector
+        ));
+        cleared(&world);
+    }
+
+    #[test]
+    fn tray_edits_preserve_character_paths_relative_to_explicit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(
+            &file,
+            "[skin]\nsprite_png='sprite.png'\nsprite_meta='sprite.toml'",
+        )
+        .unwrap();
+        fs::write(dir.path().join("sprite.png"), SHEET).unwrap();
+        fs::write(
+            dir.path().join("sprite.toml"),
+            format!("{IDLE}\n[behavior]\ninitial_mood='quiet'"),
+        )
+        .unwrap();
+        let (mut config, mut path) = AppConfig::load(Some(&file));
+        config.set_language(Language::Ja, &mut path);
+        config.set_scale(1.5, &mut path);
+        assert_eq!(path.as_ref(), Some(&file));
+        let (reloaded, path) = AppConfig::load(path.as_deref());
+        let mut world = CatWorld::new(reloaded.to_physics_params());
+        reloaded.load_skin(&mut world, path.as_deref());
+        assert_eq!(world.mood(), "quiet");
+    }
 
     #[test]
     fn display_language_round_trips_without_a_top_level_key() {
@@ -615,9 +956,26 @@ mod tests {
             assert_eq!(std::env::var_os("APPDATA"), Some(home));
             let (mut config, mut path) = AppConfig::load(None);
             assert!(path.is_none());
+            assert_eq!(config.resolved_coat(), CatCoat::MaineCoon);
             config.set_scale(0.75, &mut path);
             assert!(path.is_some());
-            assert_eq!(AppConfig::load(None).0.cat.scale, 0.75);
+            let (restarted, _) = AppConfig::load(None);
+            assert_eq!(restarted.cat.scale, 0.75);
+            assert_eq!(restarted.resolved_coat(), CatCoat::MaineCoon);
+            let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/galleon-cel");
+            skins::install_local(&skins::home().unwrap(), &example).unwrap();
+            AppConfig::select(&mut path, "galleon-cel").unwrap();
+            let (mut selected, _) = AppConfig::load(None);
+            selected.set_scale(0.5, &mut path);
+            let (selected, _) = AppConfig::load(None);
+            let mut world = CatWorld::new(selected.to_physics_params());
+            assert_eq!(selected.cat.scale, 0.5);
+            assert!(matches!(
+                selected.load_skin(&mut world, path.as_deref()),
+                SkinSource::Cel(_)
+            ));
+            AppConfig::select(&mut path, "builtin:black").unwrap();
+            assert_eq!(AppConfig::load(None).0.resolved_coat(), CatCoat::Black);
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -644,8 +1002,41 @@ mod tests {
         let parsed: AppConfig = toml::from_str(raw).expect("config.example.toml should parse");
         assert!(parsed.display.show_cat);
         assert_eq!(parsed.resolved_dot_mode(), DotMode::Off);
-        assert_eq!(parsed.resolved_coat(), CatCoat::Black);
+        assert_eq!(parsed.resolved_coat(), CatCoat::MaineCoon);
         assert_eq!(parsed.to_physics_params(), PhysicsParams::default());
+    }
+
+    #[test]
+    fn missing_coat_and_broken_assets_fall_back_to_shaoye_unless_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (skin, expected) in [
+            ("", CatCoat::MaineCoon),
+            ("preset = ''", CatCoat::MaineCoon),
+            ("preset = 'unknown'", CatCoat::MaineCoon),
+            ("sprite_png = 'missing.png'", CatCoat::MaineCoon),
+            (
+                "preset = 'black'\nsprite_png = 'missing.png'",
+                CatCoat::Black,
+            ),
+            ("active = 'builtin:black'", CatCoat::Black),
+            (
+                "active = 'builtin:orange'\npreset = 'black'",
+                CatCoat::Orange,
+            ),
+        ] {
+            let source = format!("[skin]\n{skin}\n");
+            fs::write(&path, &source).unwrap();
+            let (config, _) = AppConfig::load(Some(&path));
+            let mut world = CatWorld::new(config.to_physics_params());
+            world.coat = CatCoat::Calico;
+            assert!(matches!(
+                config.load_skin(&mut world, Some(&path)),
+                SkinSource::ProceduralVector
+            ));
+            assert_eq!(world.snapshot().coat, expected, "{skin}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
     }
 
     #[test]

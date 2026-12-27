@@ -1,13 +1,19 @@
+mod behavior;
+mod circle;
 mod controller;
 pub mod i18n;
 pub mod input;
 mod motion;
+mod movement;
+mod pursuit;
 mod shake;
 pub mod sprite;
 pub mod state;
 
+pub use behavior::{Behavior, Reaction};
 pub use controller::CatWorld;
 pub use input::{GlobalInput, MouseButton};
+pub use movement::{MovementMode, MovementProfile};
 pub use sprite::{AnimationSpec, FrameUv, SpriteSheetMeta};
 pub use state::{CatAction, CatCoat, Direction8, DotMode};
 
@@ -70,6 +76,21 @@ impl Default for PhysicsParams {
     }
 }
 
+/// A temporary named clip shared by both renderers, independent of input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewClip {
+    name: [u8; 64],
+    len: u8,
+    pub elapsed: f32,
+    seconds: f32,
+}
+
+impl PreviewClip {
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.name[..self.len as usize]).expect("preview name came from &str")
+    }
+}
+
 /// 交给渲染层的每帧完整姿态与物理状态快照
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderState {
@@ -99,8 +120,14 @@ pub struct RenderState {
     pub eye_open: f32,
     /// 步态相位（随行走/奔跑位移累加，保证脚步不打滑）
     pub gait_phase: f32,
+    /// 后脚试探地面的程度，落脚后渐渐过渡到倒步。
+    pub retreat_probe: f32,
+    /// 退避已经走完的距离比例，探脚时为零，正常行走或停稳时为空。
+    pub retreat_progress: Option<f32>,
     /// 前爪拍击、拖动时底层的步态
     pub gait: CatAction,
+    /// 当前皮肤的移动速度档位。
+    pub movement_mode: MovementMode,
     /// 加速时的步幅伸缩倍数
     pub stride_scale: f32,
     /// 急转、冲刺和快速唤醒的额外抬升量（模型单位）
@@ -113,8 +140,13 @@ pub struct RenderState {
     pub roll_direction: f32,
     /// 当前动作状态
     pub action: CatAction,
+    /// 自定义角色的动画覆盖，不改变物理动作。
+    pub reaction: Option<Reaction>,
+    pub preview: Option<PreviewClip>,
     /// 当前动作已持续时间（秒）
     pub anim_time: f32,
+    /// 正在起身且此前趴到一半时，记录被打断的趴下动作已播放的秒数。
+    pub wake_from_lie_down: Option<f32>,
     /// 动作归一化进度（0.0..=1.0，用于一次性动作过渡）
     pub action_progress: f32,
     /// 全局累计运行时间（秒，用于呼吸/粒子平滑循环）

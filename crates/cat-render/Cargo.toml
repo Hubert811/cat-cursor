@@ -13,3 +13,5 @@ pollster.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true
 wgpu.workspace = true
+serde.workspace = true
+serde_json.workspace = true

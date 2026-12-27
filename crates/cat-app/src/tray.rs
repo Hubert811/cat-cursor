@@ -1,5 +1,8 @@
+mod manager;
+use crate::config::AppConfig;
 use cat_core::i18n::{Language, Locale, current_locale};
 use cat_core::{CatCoat, DotMode, GlobalInput, tr_format};
+use std::path::PathBuf;
 use tracing::{info, warn};
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -26,14 +29,10 @@ fn choice_by_id<T: Copy>(choices: &[(T, CheckMenuItem)], id: &MenuId) -> Option<
         .map(|(value, _)| *value)
 }
 
-fn check_active<T: PartialEq>(choices: &[(T, CheckMenuItem)], active: T) -> bool {
-    let mut matched = false;
+fn check_active<T: PartialEq>(choices: &[(T, CheckMenuItem)], active: T) {
     for (value, item) in choices {
-        let checked = *value == active;
-        item.set_checked(checked);
-        matched |= checked;
+        item.set_checked(*value == active);
     }
-    matched
 }
 
 struct ScaleChoices(Vec<(f32, CheckMenuItem)>);
@@ -51,16 +50,9 @@ impl ScaleChoices {
     }
 
     fn select(&self, active: f32, locale: Locale) -> String {
-        if check_active(&self.0, active) {
-            locale.text("桌宠大小", "猫の大きさ", "Cat Size").to_owned()
-        } else {
-            let percent = (active * 10_000.).round() / 100.;
-            match locale {
-                Locale::Zh => format!("桌宠大小（自定义 {percent}%）"),
-                Locale::Ja => format!("猫の大きさ（カスタム {percent}%）"),
-                Locale::En => format!("Cat Size (Custom {percent}%)"),
-            }
-        }
+        check_active(&self.0, active);
+        let percent = (active * 10_000.).round() / 100.;
+        format!("{} · {percent}%", locale.text("大小", "サイズ", "Size"))
     }
 }
 
@@ -107,22 +99,17 @@ impl TrayItems {
     }
 
     fn relabel(&self, language: Language, locale: Locale) {
-        self.toggle_cat.set_text(locale.text(
-            "显示 / 隐藏猫咪",
-            "猫を表示／非表示",
-            "Show / Hide Cat",
-        ));
         self.loading
             .set_text(locale.text("加载中", "読み込み中", "Loading"));
         self.meow
             .set_text(locale.text("喵叫（无声）", "鳴く（音声なし）", "Meow (Silent)"));
         self.reload.set_text(locale.text(
-            "重载配置与外部皮肤",
-            "設定と外部スキンを再読み込み",
-            "Reload Settings and External Skin",
+            "重新加载配置与皮肤",
+            "設定とスキンを再読み込み",
+            "Reload Settings and Skins",
         ));
         self.quit
-            .set_text(locale.text("退出 cat-cursor", "cat-cursor を終了", "Quit cat-cursor"));
+            .set_text(locale.text("退出 CC", "CC を終了", "Quit CC"));
 
         for (coat, item) in &self.coats {
             item.set_text(coat.localized_name(locale));
@@ -134,6 +121,14 @@ impl TrayItems {
             item.set_text(choice.label(locale));
         }
         check_active(&self.languages, language);
+    }
+
+    fn set_visible(&self, visible: bool, l: Locale) {
+        self.toggle_cat.set_text(if visible {
+            l.text("隐藏桌宠", "キャラクターを隠す", "Hide Character")
+        } else {
+            l.text("显示桌宠", "キャラクターを表示", "Show Character")
+        });
     }
 
     fn command(&self, id: &MenuId) -> Option<TrayCommand> {
@@ -159,39 +154,50 @@ impl TrayItems {
 
 pub struct TrayController {
     tray: Option<TrayIcon>,
+    manager: manager::Manager,
     items: TrayItems,
-    skin_sub: Submenu,
     scale_sub: Submenu,
-    preview: Submenu,
     dot_sub: Submenu,
     language_sub: Submenu,
+    visible: bool,
 }
 
 fn tooltip(locale: Locale) -> &'static str {
     locale.text(
-        "cat-cursor · 桌面猫咪光标",
-        "cat-cursor · デスクトップの猫カーソル",
-        "cat-cursor · Desktop Cat Cursor",
+        "Custom Cursor · 桌面伙伴",
+        "Custom Cursor · デスクトップの相棒",
+        "Custom Cursor · Desktop companion",
     )
 }
 
 impl TrayController {
+    fn new(
+        initial_coat: CatCoat,
+        initial_dot_mode: DotMode,
+        initial_scale: f32,
+        config: &AppConfig,
+    ) -> Self {
+        let mut controller = Self {
+            tray: None,
+            manager: manager::Manager::new(),
+            items: TrayItems::new(initial_coat, initial_dot_mode),
+            scale_sub: Submenu::new("", true),
+            dot_sub: Submenu::new("", true),
+            language_sub: Submenu::new("", true),
+            visible: config.display.show_cat,
+        };
+        controller.set_active_language(config.display.language, initial_scale);
+        controller.sync_skin(config);
+        controller
+    }
+
     pub fn try_new(
         initial_coat: CatCoat,
         initial_dot_mode: DotMode,
         initial_scale: f32,
-        language: Language,
+        config: &AppConfig,
     ) -> Self {
-        let mut controller = Self {
-            tray: None,
-            items: TrayItems::new(initial_coat, initial_dot_mode),
-            skin_sub: Submenu::new("", true),
-            scale_sub: Submenu::new("", true),
-            preview: Submenu::new("", true),
-            dot_sub: Submenu::new("", true),
-            language_sub: Submenu::new("", true),
-        };
-        controller.set_active_language(language, initial_scale);
+        let mut controller = Self::new(initial_coat, initial_dot_mode, initial_scale, config);
         let menu = controller.build_menu();
         let locale = current_locale();
         controller.tray = match build_cat_tray_icon(initial_coat).and_then(|icon| {
@@ -227,45 +233,49 @@ impl TrayController {
     }
 
     fn build_menu(&self) -> Menu {
-        let menu = Menu::new();
-        let _ = menu.append(&self.items.toggle_cat);
-        for (_, item) in &self.items.coats {
-            let _ = self.skin_sub.append(item);
-        }
+        let menu = self.manager.root.clone();
         for (_, item) in &self.items.scales.0 {
             let _ = self.scale_sub.append(item);
         }
-        let _ = self.preview.append(&self.items.loading);
-        let _ = self.preview.append(&self.items.meow);
         for (_, item) in &self.items.dots {
             let _ = self.dot_sub.append(item);
         }
         for (_, item) in &self.items.languages {
             let _ = self.language_sub.append(item);
         }
-        let _ = menu.append_items(&[
-            &self.skin_sub,
-            &self.scale_sub,
-            &self.preview,
+        let _ = self.manager.tools.append_items(&[
             &self.dot_sub,
             &self.language_sub,
+            &PredefinedMenuItem::separator(),
+            &self.manager.launch,
+            &self.manager.updates,
+            &PredefinedMenuItem::separator(),
             &self.items.reload,
+            &self.manager.about,
+        ]);
+        let _ = menu.append_items(&[
+            &self.items.toggle_cat,
+            &self.manager.installed,
+            &self.scale_sub,
+            &self.manager.preview,
+            &PredefinedMenuItem::separator(),
+            &self.manager.market,
+            &self.manager.tools,
             &PredefinedMenuItem::separator(),
             &self.items.quit,
         ]);
         menu
     }
 
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        self.items.set_visible(visible, current_locale());
+    }
+
     pub fn set_active_language(&self, language: Language, scale: f32) {
         let locale = current_locale();
         self.items.relabel(language, locale);
-        self.skin_sub
-            .set_text(locale.text("切换皮肤", "猫の種類", "Change Skin"));
-        self.preview.set_text(locale.text(
-            "预览动画",
-            "アニメーションのプレビュー",
-            "Preview Animation",
-        ));
+        self.items.set_visible(self.visible, locale);
         self.dot_sub
             .set_text(locale.text("定位圆点", "カーソルの目印", "Pointer Dot"));
         self.language_sub
@@ -274,6 +284,17 @@ impl TrayController {
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(tooltip(locale)));
         }
+    }
+
+    // A read-only configuration still permits an in-memory switch.
+    // Keep the active skin, export target and preview list in agreement.
+    pub fn use_temporary_coat(&mut self, config: &mut AppConfig, active: CatCoat) {
+        config.current = None;
+        config.skin.active = format!("builtin:{}", active.id());
+        config.skin.preset = active.id().to_owned();
+        config.skin.sprite_png.clear();
+        self.set_active_coat(active);
+        self.sync_skin(config);
     }
 
     pub fn set_active_coat(&self, active: CatCoat) {
@@ -294,16 +315,53 @@ impl TrayController {
             .set_text(self.items.scales.select(active, current_locale()));
     }
 
-    /// 非阻塞拉取当前待处理的托盘菜单事件
-    pub fn poll_commands(&self) -> Vec<TrayCommand> {
-        MenuEvent::receiver()
-            .try_iter()
-            .filter_map(|event| self.items.command(&event.id))
-            .collect()
+    pub fn sync_skin(&mut self, config: &AppConfig) {
+        self.manager.refresh(config, &self.items);
+    }
+
+    pub fn poll_commands(
+        &mut self,
+        config: &AppConfig,
+        path: &mut Option<PathBuf>,
+        world: &mut cat_core::CatWorld,
+    ) -> Vec<TrayCommand> {
+        let mut commands = Vec::new();
+        if let Some(command) = self.manager.poll(config, path) {
+            commands.push(command);
+        }
+        for event in MenuEvent::receiver().try_iter() {
+            if let Some(cmd) = self.items.command(&event.id) {
+                if let TrayCommand::SetCoat(coat) = cmd {
+                    match AppConfig::select(path, &format!("builtin:{}", coat.id())) {
+                        Ok(()) => commands.push(TrayCommand::ReloadConfig),
+                        Err(e) => {
+                            self.manager.error(e);
+                            commands.push(cmd);
+                        }
+                    }
+                } else {
+                    commands.push(cmd);
+                }
+            } else {
+                match self.manager.handle(&event.id, config, path, world) {
+                    Ok(Some(command)) => commands.push(command),
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.manager.error(e);
+                        // Restore checkmarks after failed writes or activation.
+                        self.manager.needs_refresh = true;
+                    }
+                }
+            }
+        }
+        if self.manager.needs_refresh {
+            self.sync_skin(config);
+        }
+        commands
     }
 }
 
-/// 按当前皮肤配色生成 32x32 萌猫托盘图标（贴纸白边 + 当前猫色 + 对应瞳色）
+/// Use the application mark by default, with coat-specific icons for alternate cats.
 fn build_cat_tray_icon(coat: CatCoat) -> Result<Icon, String> {
     Icon::from_rgba(tray_pixels(coat), 32, 32).map_err(|e| {
         tr_format!(
@@ -312,6 +370,11 @@ fn build_cat_tray_icon(coat: CatCoat) -> Result<Icon, String> {
             "Could not create tray icon ({e})",
         )
     })
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn app_icon_pixels() -> Vec<u8> {
+    tray_pixels(CatCoat::Black)
 }
 
 fn tray_pixels(coat: CatCoat) -> Vec<u8> {
@@ -335,45 +398,7 @@ fn tray_pixels(coat: CatCoat) -> Vec<u8> {
 
     let border = [246, 246, 243, 255];
     let (fur, ear_in, eye_l, eye_r, nose) = match coat {
-        CatCoat::MaineCoon => {
-            // 少爷的尖耳、银灰虎斑和颈侧白毛。左右镜像，编译时限定每半行 8 格。
-            const HALF: [&[u8; 8]; 16] = [
-                b"..W.....",
-                b".WDW....",
-                b".WBDW...",
-                b".WBCDW..",
-                b".WBCCWWW",
-                b".WDBCBBD",
-                b".WBDBDBD",
-                b"WBBBKKDB",
-                b".WBKEEKB",
-                b"WDBBKCBK",
-                b".WBCCCKN",
-                b"WDBBCCCK",
-                b".WWDBCCC",
-                b"..WCCDBC",
-                b"..WCCDCC",
-                b"...WW.WW",
-            ];
-            for (y, row) in HALF.iter().enumerate() {
-                for (x, &pixel) in row.iter().enumerate() {
-                    let color = match pixel {
-                        b'W' => border,
-                        b'B' => [173, 176, 184, 255],
-                        b'D' => [76, 77, 85, 255],
-                        b'C' => [255, 255, 255, 255],
-                        b'E' => [218, 206, 131, 255],
-                        b'K' => [22, 23, 27, 255],
-                        b'N' => [243, 153, 160, 255],
-                        _ => continue,
-                    };
-                    plot(x as i32, y as i32, color);
-                    plot(15 - x as i32, y as i32, color);
-                }
-            }
-            return rgba;
-        }
-        CatCoat::Black => (
+        CatCoat::MaineCoon | CatCoat::Black => (
             [18, 20, 24, 255],
             [76, 54, 64, 255],
             [234, 183, 60, 255],
@@ -443,15 +468,115 @@ fn tray_pixels(coat: CatCoat) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    // AppKit requires the main thread for NSMenu creation. The standard
+    // Rust test runner creates a worker thread for each test.
+    #[cfg(not(target_os = "macos"))]
+    fn menus(config: &AppConfig) -> (TrayController, Menu) {
+        let c = TrayController::new(
+            config.resolved_coat(),
+            config.resolved_dot_mode(),
+            config.cat.scale,
+            config,
+        );
+        let root = c.build_menu();
+        (c, root)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_common_actions_live_at_the_root() {
+        let (c, root) = menus(&AppConfig::default());
+        assert_eq!(root.items().len(), 9, "seven commands and two dividers");
+        let ids = root
+            .items()
+            .iter()
+            .map(|row| row.id().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids[0], *c.items.toggle_cat.id());
+        assert_eq!(ids[1], *c.manager.installed.id());
+        assert_eq!(ids[2], *c.scale_sub.id());
+        assert_eq!(ids[3], *c.manager.preview.id());
+        assert_eq!(ids[5], *c.manager.market.id());
+        assert_eq!(ids[6], *c.manager.tools.id());
+        assert_eq!(ids[8], *c.items.quit.id());
+        for id in [
+            c.language_sub.id(),
+            c.dot_sub.id(),
+            c.items.reload.id(),
+            c.manager.about.id(),
+        ] {
+            assert!(c.manager.tools.items().iter().any(|row| row.id() == id));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn skin_previews_are_one_level_deep_and_survive_refresh() {
+        let skin = crate::skins::Skin::read(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/galleon-cel"),
+        )
+        .unwrap();
+        let mut config = AppConfig {
+            current: Some(skin),
+            ..Default::default()
+        };
+        let (mut c, _root) = menus(&config);
+        for _ in 0..2 {
+            c.sync_skin(&config);
+            let rows = c.manager.preview.items();
+            let previews = &config.current.as_ref().unwrap().meta.previews;
+            assert_eq!(rows.len(), previews.len() + 3); // divider, Loading, Meow
+            for (row, preview) in rows.iter().zip(previews) {
+                assert_eq!(row.as_menuitem().unwrap().text(), preview.name());
+            }
+            assert!(!c.items.coats.iter().any(|(_, item)| item.is_checked()));
+        }
+        config.current = None;
+        c.sync_skin(&config);
+        assert_eq!(c.manager.preview.items().len(), 2);
+        assert_eq!(
+            c.items
+                .coats
+                .iter()
+                .filter(|(_, item)| item.is_checked())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn preset_sizes_are_visible_without_opening_a_submenu() {
+        let sizes = ScaleChoices::new();
+        for locale in [Locale::Zh, Locale::Ja, Locale::En] {
+            assert!(sizes.select(0.5, locale).contains("50%"));
+            assert_eq!(
+                sizes.0.iter().filter(|(_, item)| item.is_checked()).count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn toggle_shows_the_action_available_in_each_language() {
+        let items = TrayItems::new(CatCoat::Black, DotMode::Off);
+        for (locale, hide, show) in [
+            (Locale::Zh, "隐藏桌宠", "显示桌宠"),
+            (Locale::Ja, "キャラクターを隠す", "キャラクターを表示"),
+            (Locale::En, "Hide Character", "Show Character"),
+        ] {
+            items.set_visible(true, locale);
+            assert_eq!(items.toggle_cat.text(), hide);
+            items.set_visible(false, locale);
+            assert_eq!(items.toggle_cat.text(), show);
+        }
+    }
+
     #[test]
     fn changing_language_localizes_custom_size_and_preserves_precision() {
         let sizes = ScaleChoices::new();
-        assert_eq!(
-            sizes.select(1.375, Locale::Ja),
-            "猫の大きさ（カスタム 137.5%）"
-        );
-        assert_eq!(sizes.select(1.375, Locale::En), "Cat Size (Custom 137.5%)");
-        assert_eq!(sizes.select(1.375, Locale::Zh), "桌宠大小（自定义 137.5%）");
+        assert_eq!(sizes.select(1.375, Locale::Ja), "サイズ · 137.5%");
+        assert_eq!(sizes.select(1.375, Locale::En), "Size · 137.5%");
+        assert_eq!(sizes.select(1.375, Locale::Zh), "大小 · 137.5%");
     }
 
     #[test]
@@ -484,25 +609,10 @@ mod tests {
             commands.push((item.id().clone(), TrayCommand::SetScale(*value)));
         }
         for (choice, locale, system, quit) in [
-            (Language::Zh, Locale::Zh, "跟随系统", "退出 cat-cursor"),
-            (
-                Language::En,
-                Locale::En,
-                "Use System Language",
-                "Quit cat-cursor",
-            ),
-            (
-                Language::Ja,
-                Locale::Ja,
-                "システム設定に従う",
-                "cat-cursor を終了",
-            ),
-            (
-                Language::Auto,
-                Locale::En,
-                "Use System Language",
-                "Quit cat-cursor",
-            ),
+            (Language::Zh, Locale::Zh, "跟随系统", "退出 CC"),
+            (Language::En, Locale::En, "Use System Language", "Quit CC"),
+            (Language::Ja, Locale::Ja, "システム設定に従う", "CC を終了"),
+            (Language::Auto, Locale::En, "Use System Language", "Quit CC"),
         ] {
             items.relabel(choice, locale);
             assert_eq!(items.quit.text(), quit);
@@ -533,23 +643,28 @@ mod tests {
     }
 
     #[test]
-    fn maine_coon_tray_icon_has_silver_stripes_and_light_olive_eyes() {
-        let rgba = tray_pixels(CatCoat::MaineCoon);
-        let count = |rgb: [u8; 3]| {
-            rgba.as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|p| p[..3] == rgb && p[3] == 255)
-                .count()
-        };
-        assert!(count([173, 176, 184]) > 100);
-        assert!(count([76, 77, 85]) > 30);
-        assert!(count([218, 206, 131]) >= 8);
-        assert!(count([255, 255, 255]) > 50);
+    fn brand_is_the_original_black_tray_cat() {
+        for language in [Locale::Zh, Locale::En, Locale::Ja] {
+            assert!(tooltip(language).starts_with("Custom Cursor"));
+        }
+        let cat = tray_pixels(CatCoat::Black);
+        assert_eq!(cat.len(), 32 * 32 * 4);
+        assert_eq!(&cat[0..4], &[0, 0, 0, 0]);
+        assert_eq!(app_icon_pixels(), cat);
+        assert_eq!(tray_pixels(CatCoat::MaineCoon), cat);
+        for data in [
+            include_bytes!("../../../assets/custom-cursor.png").as_slice(),
+            include_bytes!("../../../pages/mark.png").as_slice(),
+            include_bytes!("../../../workshop/site/icon.png").as_slice(),
+        ] {
+            let icon = image::load_from_memory(data).unwrap().into_rgba8();
+            assert_eq!(icon.dimensions(), (32, 32));
+            assert_eq!(icon.as_raw(), &cat);
+        }
     }
 
     #[test]
-    fn selecting_each_coat_shows_one_checked_item_and_a_distinct_icon() {
+    fn selecting_each_coat_shows_one_checked_item_and_its_icon() {
         let mut icons = std::collections::HashSet::new();
         let menu = TrayItems::new(CatCoat::Black, DotMode::Off);
         menu.relabel(Language::Zh, Locale::Zh);
@@ -568,10 +683,12 @@ mod tests {
             assert_eq!(checked[0].0, active);
             assert_eq!(checked[0].1.text(), active.display_name());
             assert!(build_cat_tray_icon(active).is_ok());
-            assert!(
-                icons.insert(tray_pixels(active)),
-                "duplicate icon: {active:?}"
-            );
+            if active != CatCoat::MaineCoon {
+                assert!(
+                    icons.insert(tray_pixels(active)),
+                    "duplicate icon: {active:?}"
+                );
+            }
         }
     }
 

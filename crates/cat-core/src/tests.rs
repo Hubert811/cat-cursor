@@ -27,6 +27,29 @@ fn hotspot(s: &RenderState, scale: f32) -> (f32, f32) {
     )
 }
 
+fn assert_clear_at_rest(s: &RenderState, scale: f32) {
+    let (x, y) = s.cursor_pos;
+    assert!(
+        matches!(
+            s.action,
+            CatAction::Sit | CatAction::LieDown | CatAction::Sleep
+        ),
+        "{s:?}"
+    );
+    let dx = (s.cat_pos.0 - x).abs();
+    assert!(dx > 40. + 45. * scale && dx < 110. + 86. * scale, "{s:?}");
+    assert!((s.cat_pos.1 - y).abs() < 40. * scale + 20., "{s:?}");
+    assert!((x - s.cat_pos.0) * s.yaw.cos() > 0., "{s:?}");
+}
+
+#[test]
+fn new_world_starts_with_shaoye_and_preserves_an_explicit_black_coat() {
+    let mut world = ready();
+    assert_eq!(world.snapshot().coat, CatCoat::MaineCoon);
+    world.coat = CatCoat::from_name(" Black ");
+    assert_eq!(tick(&mut world, 1).coat, CatCoat::Black);
+}
+
 #[test]
 fn maine_coon_config_aliases_round_trip_to_one_menu_entry() {
     for alias in ["maine_coon", "mainecoon", "maine-coon"] {
@@ -65,8 +88,17 @@ fn projected_paw_reaches_the_cursor_and_respects_user_scale_and_offset() {
         cursor(&mut world, 500., 400.);
         assert_eq!(world.snapshot().cursor_pos, (500., 400.));
         assert_eq!(world.snapshot().cat_pos, s.cat_pos);
-        let settled = tick(&mut world, 180);
-        let (x, y) = hotspot(&settled, scale);
+        let settled = tick(&mut world, 240);
+        assert_clear_at_rest(&settled, scale);
+        tap(&mut world, MouseButton::Left);
+        // Large skins can start farther from the target than the wind-up
+        // permits. Wait for the approach, then verify the actual impact.
+        let contact = (0..60)
+            .map(|_| tick(&mut world, 1))
+            .find(|s| s.click_ripple.is_some())
+            .expect("click did not land");
+        assert_eq!(contact.click_ripple, Some(((500., 400.), 0.)));
+        let (x, y) = hotspot(&contact, scale);
         assert!(
             (x - 500. - offset.0).hypot(y - 400. - offset.1) < 0.8,
             "{settled:?}"
@@ -167,7 +199,7 @@ fn dashed_click_is_delayed_until_paw_can_reach_its_target() {
     tap(&mut world, MouseButton::Left);
     let mut start = None;
     let mut hit = None;
-    for i in 1..=35 {
+    for i in 1..=90 {
         let state = tick(&mut world, 1);
         if state.action == CatAction::PawLeft {
             start.get_or_insert(i);
@@ -178,8 +210,14 @@ fn dashed_click_is_delayed_until_paw_can_reach_its_target() {
             assert!((x - 800.).hypot(y - 300.) < 10.);
         }
     }
-    assert!((15..=17).contains(&start.unwrap()));
-    assert!((25..=27).contains(&hit.unwrap()));
+    let earliest =
+        ((800. - 300. - 2. * PAW_REACH * MODEL_SCALE) / world.movement().run / DT).ceil() as i32;
+    let hit = hit.unwrap();
+    assert!(
+        (earliest..=earliest + 24).contains(&hit),
+        "hit at {hit}, earliest {earliest}"
+    );
+    assert_eq!(hit - start.unwrap(), 10);
 }
 
 #[test]
@@ -241,9 +279,9 @@ fn dragging_grips_until_release_and_tray_previews_recover() {
 #[test]
 fn default_idle_chain_and_two_wake_speeds() {
     let mut world = ready();
-    assert_eq!(tick(&mut world, 59).action, CatAction::Idle);
-    assert_eq!(tick(&mut world, 2).action, CatAction::Sit);
-    assert_eq!(tick(&mut world, 70).action, CatAction::Sit);
+    assert_eq!(tick(&mut world, 59).action, CatAction::Walk);
+    assert_eq!(tick(&mut world, 60).action, CatAction::Sit);
+    assert_eq!(tick(&mut world, 12).action, CatAction::Sit);
     let lying = tick(&mut world, 2);
     assert_eq!(lying.action, CatAction::LieDown);
     assert!((lying.action_progress - 0.2775).abs() < 0.01);
@@ -295,10 +333,9 @@ fn idle_progresses_sit_liedown_sleep_and_wakes_up() {
     let mut world = CatWorld::new(params);
     world.push_input(GlobalInput::PointerMove { x: 50.0, y: 50.0 });
 
-    for _ in 0..45 {
-        world.step(1.0 / 60.0);
-    }
-    assert_eq!(world.snapshot().action, CatAction::Sit);
+    // A short sit timer must not accelerate or cut off a backstep.
+    assert_eq!(tick(&mut world, 45).action, CatAction::Walk);
+    assert_eq!(tick(&mut world, 66).action, CatAction::Sit);
 
     for _ in 0..120 {
         world.step(1.0 / 60.0);
@@ -361,7 +398,8 @@ fn taps_and_rest_keep_wall_clock_time_at_supported_frame_rates() {
         }
         let contact = hit.unwrap();
         assert!((contact - 0.168).abs() <= dt, "fps={fps}, hit={contact}");
-        assert_eq!(world.snapshot().action, CatAction::Idle);
+        // A stationary click is followed by a backwards walk before sitting.
+        assert_eq!(world.snapshot().action, CatAction::Walk);
         for _ in 0..fps * 4 {
             world.step(dt);
         }
@@ -399,7 +437,17 @@ fn natural_shakes_center_the_cat_and_hard_tumbles_ignore_clicks() {
             let (x, y) = hotspot(&purr, 1.);
             assert!((x - 300.).hypot(y - 300.) < 15.);
             cursor(&mut world, 700., 300.);
-            assert_ne!(tick(&mut world, 10).action, CatAction::Purr360);
+            let mut previous = purr.cat_pos;
+            for _ in 0..10 {
+                let s = tick(&mut world, 1);
+                assert!(
+                    (s.cat_pos.0 - previous.0).hypot(s.cat_pos.1 - previous.1) < 18.,
+                    "jump after purr"
+                );
+                previous = s.cat_pos;
+            }
+            assert_ne!(world.snapshot().action, CatAction::Purr360);
+            assert!(tick(&mut world, 60).cat_pos.0 > 550.);
         }
     }
 }
@@ -447,7 +495,7 @@ fn reversing_direction_keeps_the_front_paw_on_the_hit_target() {
     }
     let settled = tick(&mut world, 120);
     assert_eq!(settled.action, CatAction::Sit);
-    assert_eq!(settled.direction, Direction8::SouthWest);
+    assert_clear_at_rest(&settled, 1.);
 }
 
 fn change_screen(world: &mut CatWorld, x: f32, y: f32) {
@@ -483,7 +531,9 @@ fn crossing_screens_drops_stale_impacts_and_keeps_clock_and_style() {
     assert!((x - 847.).hypot(y - 591.) < 0.01);
     for _ in 0..30 {
         let next = tick(&mut world, 1);
-        assert_eq!(next.action, CatAction::Idle);
+        assert!(matches!(next.action, CatAction::Idle | CatAction::Walk));
+        assert_eq!(next.cursor_pos, (840., 600.));
+        assert_eq!(next.action, next.gait);
         assert!(!next.show_dot);
         assert!(next.click_ripple.is_none());
     }
@@ -533,7 +583,7 @@ fn crossing_screens_preserves_left_drag_until_release() {
 }
 
 #[test]
-fn rescaling_a_sleeping_cat_keeps_the_hotspot_and_does_not_wake_it() {
+fn rescaling_a_sleeping_cat_keeps_hover_clear_and_does_not_wake_it() {
     let mut world = ready();
     assert_eq!(tick(&mut world, 240).action, CatAction::Sleep);
     for scale in [0.5, 2., 1.] {
@@ -541,8 +591,7 @@ fn rescaling_a_sleeping_cat_keeps_the_hotspot_and_does_not_wake_it() {
         let s = tick(&mut world, 1);
         assert_eq!(s.action, CatAction::Sleep);
         assert_eq!(s.cat_vel, (0., 0.));
-        let (x, y) = hotspot(&s, scale);
-        assert!((x - 300.).hypot(y - 300.) < 0.01, "{s:?}");
+        assert_clear_at_rest(&s, scale);
     }
 }
 
@@ -554,8 +603,7 @@ fn rest_heading_puts_the_body_inside_the_active_display() {
         let state = tick(&mut world, 180);
         assert!((20.0..1004.).contains(&state.cat_pos.0), "{state:?}");
         assert!(state.cat_pos.1 > 12., "{state:?}");
-        let (px, py) = hotspot(&state, 1.);
-        assert!((px - x).hypot(py - y) < 1.);
+        assert_clear_at_rest(&state, 1.);
     }
 }
 
@@ -626,8 +674,324 @@ fn top_corners_settle_without_a_perpetual_turn() {
             change_screen(&mut world, x, y);
             let state = tick(&mut world, 340);
             assert_eq!(state.action, CatAction::Sleep, "{scale} {x} {y}");
-            let (px, py) = hotspot(&state, scale);
-            assert!((px - x).hypot(py - y) < 1., "{scale} {x} {y}");
+            assert_clear_at_rest(&state, scale);
         }
     }
 }
+
+#[test]
+fn pursuit_keeps_turns_even_when_moves_arrive_in_one_frame() {
+    let mut world = ready();
+    cursor(&mut world, 600., 300.);
+    cursor(&mut world, 600., 540.);
+    let first = tick(&mut world, 6);
+    assert_eq!(first.cursor_pos, (600., 540.));
+    assert!(
+        first.cat_pos.1 < 318.,
+        "jumped diagonally: {:?}",
+        first.cat_pos
+    );
+    let mut rounded_corner = false;
+    let mut ran = false;
+    let mut walked_after_run = false;
+    for _ in 0..210 {
+        let s = tick(&mut world, 1);
+        rounded_corner |= s.cat_pos.0 > 514. && s.cat_pos.1 < 345.;
+        if s.cat_pos.1 > 430. {
+            assert!(rounded_corner, "cut the corner at {:?}", s.cat_pos);
+        }
+        ran |= s.action == CatAction::Run;
+        walked_after_run |= ran && s.action == CatAction::Walk;
+    }
+    assert!(rounded_corner && walked_after_run);
+    assert_clear_at_rest(&world.snapshot(), 1.);
+}
+
+#[test]
+fn pursuit_watches_small_movements_and_leaves_room_to_chase() {
+    let mut world = ready();
+    let origin = world.snapshot().cat_pos;
+    cursor(&mut world, 300., 307.);
+    let watched = tick(&mut world, 12);
+    assert!(watched.eye_look.0.abs() > 0.1);
+    assert!((watched.cat_pos.0 - origin.0).hypot(watched.cat_pos.1 - origin.1) < 0.5);
+    for frame in 1..=40 {
+        cursor(&mut world, 300. + 6. * frame as f32, 307.);
+        world.step(DT);
+    }
+    let chasing = world.snapshot();
+    assert!(chasing.cursor_pos.0 - hotspot(&chasing, 1.).0 > 60.);
+    assert_clear_at_rest(&tick(&mut world, 150), 1.);
+}
+
+#[test]
+fn pursuit_remembers_how_playful_the_cat_was_but_forgets_old_screen_positions() {
+    let mut rested = ready();
+    let mut playing = ready();
+    tick(&mut rested, 480);
+    for frame in 1..=240 {
+        cursor(&mut playing, 300. + 5. * frame as f32, 300.);
+        playing.step(DT);
+    }
+    let travel = |world: &mut CatWorld| {
+        change_screen(world, 500., 300.);
+        let before = world.snapshot().cat_pos;
+        cursor(world, 320., 300.);
+        let after = tick(world, 21).cat_pos;
+        before.0 - after.0
+    };
+    let slow = travel(&mut rested);
+    let quick = travel(&mut playing);
+    assert!(
+        slow > 5. && quick > slow + 25.,
+        "rested={slow}, playing={quick}"
+    );
+    for world in [&mut playing, &mut rested] {
+        assert_clear_at_rest(&tick(world, 180), 1.);
+    }
+}
+
+#[test]
+fn resting_cat_steps_back_and_keeps_the_hover_target_clear_until_clicked() {
+    for fps in [15, 60, 120] {
+        let mut world = ready();
+        world.dot_mode = DotMode::Smart;
+        let initial = world.snapshot().cat_pos;
+        let mut stepped = false;
+        let mut previous = initial;
+        for i in 1..=fps * 5 {
+            world.step(1. / fps as f32);
+            let s = world.snapshot();
+            assert_eq!(s.cursor_pos, (300., 300.));
+            let delta = (s.cat_pos.0 - previous.0).hypot(s.cat_pos.1 - previous.1);
+            assert!(delta < 340. / fps as f32, "jump {delta} at {fps} fps");
+            previous = s.cat_pos;
+            stepped |= s.action == CatAction::Walk && s.cat_vel.0.hypot(s.cat_vel.1) > 20.;
+            if i >= fps * 3 / 2 {
+                assert!(
+                    s.cat_pos.1 < 260. || (s.cat_pos.0 - 300.).abs() > 93.,
+                    "{s:?}"
+                );
+                assert_eq!(s.dot_alpha, 0.);
+            }
+        }
+        assert!(stepped);
+        assert_eq!(world.snapshot().action, CatAction::Sleep);
+        cursor(&mut world, 303., 300.);
+        assert_eq!(tick(&mut world, 5).cat_pos, previous);
+        tap(&mut world, MouseButton::Right);
+        assert_eq!(world.snapshot().action, CatAction::PawRight);
+        let strike = tick(&mut world, 11);
+        assert_eq!(strike.click_ripple, Some(((303., 300.), 0.)));
+        let (x, y) = hotspot(&strike, 1.);
+        assert!((x - 303.).hypot(y - 300.) < 4.);
+    }
+}
+
+#[test]
+fn holding_the_button_keeps_the_cat_from_backing_off() {
+    let mut world = ready();
+    world.push_input(GlobalInput::MouseDown(MouseButton::Left));
+    let held = tick(&mut world, 300);
+    assert_eq!(held.action, CatAction::Idle);
+    let (x, y) = hotspot(&held, 1.);
+    assert!((x - 300.).hypot(y - 300.) < 1.);
+    world.push_input(GlobalInput::MouseUp(MouseButton::Left));
+    let moved = tick(&mut world, 123);
+    assert_eq!(moved.action, CatAction::Sit);
+    assert_clear_at_rest(&moved, 1.);
+}
+
+#[test]
+fn pursuit_resumes_after_slow_drift_without_snapping_back_to_the_old_pointer() {
+    let mut world = ready();
+    let resting = tick(&mut world, 120).cat_pos;
+    let mut previous = resting;
+    for i in 1..=80 {
+        cursor(&mut world, 300. - 2. * i as f32, 300.);
+        let state = tick(&mut world, 1);
+        assert!((state.cat_pos.0 - previous.0).hypot(state.cat_pos.1 - previous.1) < 10.);
+        previous = state.cat_pos;
+    }
+    assert!(previous.0 < resting.0 - 90.);
+}
+
+#[test]
+fn pursuit_accelerates_with_distance_and_keeps_time_across_refresh_rates() {
+    let travel = |fps: i32, distance: f32| {
+        let mut world = ready();
+        cursor(&mut world, 300. - distance, 300.);
+        let mut ran = false;
+        for _ in 0..fps / 3 {
+            world.step(1. / fps as f32);
+            ran |= world.snapshot().gait == CatAction::Run;
+        }
+        let (x, _) = hotspot(&world.snapshot(), 1.);
+        (300. - x, ran)
+    };
+    let (walk, running) = travel(60, 66.);
+    assert!(!running && walk > 10.);
+    let (run, running) = travel(60, 570.);
+    assert!(running && run > 3. * walk);
+    for fps in [15, 30, 120, 240] {
+        let (distance, running) = travel(fps, 570.);
+        assert!(
+            running && (distance - run).abs() < 12.,
+            "fps={fps} at {distance}, 60 fps at {run}"
+        );
+    }
+}
+
+#[test]
+fn clicking_during_a_chase_discards_the_old_route() {
+    let mut world = ready();
+    cursor(&mut world, 930., 300.);
+    tick(&mut world, 10);
+    cursor(&mut world, 520., 660.);
+    tap(&mut world, MouseButton::Middle);
+    let mut hit = false;
+    for _ in 0..240 {
+        let s = tick(&mut world, 1);
+        assert!(s.cat_pos.0 < 710., "{s:?}");
+        if let Some((pos, 0.)) = s.click_ripple {
+            assert_eq!(pos, (520., 660.));
+            let (x, y) = hotspot(&s, 1.);
+            assert!((x - 520.).hypot(y - 660.) < 12.);
+            hit = true;
+        }
+    }
+    assert!(hit);
+    assert_clear_at_rest(&world.snapshot(), 1.);
+}
+
+#[test]
+fn a_sleepy_stretch_does_not_consume_the_route_while_the_feet_are_frozen() {
+    let mut world = ready();
+    let sleeping = tick(&mut world, 300);
+    cursor(&mut world, 288., 300.);
+    let stretching = tick(&mut world, 160);
+    assert_eq!(stretching.action, CatAction::WakeUp);
+    assert_eq!(stretching.cat_pos, sleeping.cat_pos);
+    let mut previous = stretching.cat_pos;
+    for _ in 0..60 {
+        let s = tick(&mut world, 1);
+        let distance = (s.cat_pos.0 - previous.0).hypot(s.cat_pos.1 - previous.1);
+        assert!(distance < 9., "jumped {distance} after stretching");
+        previous = s.cat_pos;
+    }
+}
+
+mod behavior;
+mod sleep_timing;
+
+#[test]
+fn a_hind_paw_checks_the_ground_before_slow_backward_steps() {
+    for fps in [15, 60, 240] {
+        let mut w = ready();
+        let start = w.snapshot().cat_pos;
+        let mut previous_phase = 0.;
+        let mut longest_probe = 0.0f32;
+        let mut peak = 0.0f32;
+        let mut moving = 0.;
+        let mut probing = 0.;
+        let dt = 1. / fps as f32;
+        for _ in 0..fps * 3 {
+            w.step(dt);
+            let s = w.snapshot();
+            if let Some(progress) = s.retreat_progress {
+                assert_eq!(s.gait, CatAction::Walk);
+                if progress == 0. {
+                    assert_eq!(s.cat_pos, start);
+                    longest_probe = longest_probe.max(s.retreat_probe);
+                    probing += dt;
+                } else {
+                    assert!(s.gait_phase < previous_phase);
+                    previous_phase = s.gait_phase;
+                    moving += dt;
+                    let velocity = s.cat_vel.0.hypot(s.cat_vel.1);
+                    peak = peak.max(velocity);
+                    assert!(s.cat_vel.0 * s.yaw.cos() + s.cat_vel.1 * s.yaw.sin() < 0.001);
+                }
+            }
+        }
+        assert!(longest_probe > 0.75 && (0.18..0.31).contains(&probing));
+        assert!(
+            moving > 1.1 && peak < 40. * 2.4 * MODEL_SCALE,
+            "moving {moving} peak {peak}"
+        );
+        assert_clear_at_rest(&w.snapshot(), 1.);
+    }
+}
+
+#[test]
+fn pointer_movement_or_click_cancels_the_probe_without_teleporting() {
+    for frame in [26, 50] {
+        let mut w = ready();
+        let at = tick(&mut w, frame);
+        assert!(at.retreat_progress.is_some());
+        let mut other = w.clone();
+        cursor(&mut w, 340., 301.);
+        let next = tick(&mut w, 1);
+        assert!(next.retreat_progress.is_none());
+        assert!((next.cat_pos.0 - at.cat_pos.0).hypot(next.cat_pos.1 - at.cat_pos.1) < 6.);
+        tap(&mut other, MouseButton::Left);
+        assert!(other.snapshot().retreat_progress.is_none());
+        let hit = tick(&mut other, 11);
+        assert_eq!(hit.click_ripple, Some(((300., 300.), 0.)));
+        let (x, y) = hotspot(&hit, 1.);
+        assert!((x - 300.).hypot(y - 300.) < 1.);
+    }
+}
+
+#[test]
+fn a_pointer_that_doubles_back_does_not_send_the_cat_to_the_old_tip() {
+    for y in [300., 315.] {
+        let mut w = ready();
+        cursor(&mut w, 900., 300.);
+        cursor(&mut w, 380., y);
+        let mut reach = 0.0f32;
+        for _ in 0..90 {
+            let s = tick(&mut w, 1);
+            reach = reach.max(hotspot(&s, 1.).0);
+        }
+        assert!(reach < 430., "still chasing the far end: {reach}");
+        assert_clear_at_rest(&tick(&mut w, 180), 1.);
+    }
+}
+
+#[test]
+fn fast_circle_takes_a_shortcut_without_jumping_or_replaying_the_loop() {
+    for fps in [30, 60, 120, 240] {
+        let mut w = CatWorld::new(PhysicsParams::default());
+        let mut prev: Option<(f32, f32)> = None;
+        let mut travel = 0.;
+        let mut started_retreat = false;
+        let mut previous_speed = 0.;
+        for frame in 0..fps * 3 {
+            let a = std::f32::consts::TAU * (frame.min(fps) as f32 / fps as f32);
+            cursor(&mut w, 480. + 265. * a.cos(), 260. - 160. * a.sin());
+            w.step(1. / fps as f32);
+            let s = w.snapshot();
+            if s.retreat_progress.is_some() {
+                assert!(previous_speed < 90., "sudden stop from {previous_speed}");
+                started_retreat = true;
+                break;
+            }
+            if let Some((x, y)) = prev {
+                let delta = (s.cat_pos.0 - x).hypot(s.cat_pos.1 - y);
+                assert!(delta < 1200. / fps as f32, "jump {delta} at {fps} fps");
+                travel += delta;
+            }
+            previous_speed = s.cat_vel.0.hypot(s.cat_vel.1);
+            prev = Some(s.cat_pos);
+        }
+        assert!(started_retreat);
+        assert!(
+            travel > 160. && travel < 1050.,
+            "{fps} fps, travelled {travel} on a 1355 pt loop"
+        );
+    }
+}
+
+mod circle;
+mod movement;

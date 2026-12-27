@@ -1,4 +1,4 @@
-//! Facial marks use tangent coordinates on the skull. Effects such as
+//! Facial marks use tangent coordinates on the skull and muzzle. Effects such as
 //! sleeping letters and hearts stay upright in screen space.
 use super::*;
 use cat_core::CatCoat;
@@ -17,6 +17,7 @@ const IRIS: Rgb = [214, 191, 131];
 const PUPIL: Rgb = [20, 18, 18];
 const CATCHLIGHT: Rgb = [255, 255, 249];
 const NOSE: Rgb = [206, 137, 124];
+const LIP: Rgb = [107, 81, 76];
 
 struct Brush<'a> {
     pm: &'a mut Pixmap,
@@ -90,6 +91,8 @@ fn circle(t: f32) -> Vec2 {
 struct Decal<'a> {
     b: &'a Skeleton,
     layer: &'a Surface,
+    origin: Vec3,
+    radii: Vec3,
     center: Vec3,
     right: Vec3,
     up: Vec3,
@@ -98,16 +101,29 @@ struct Decal<'a> {
 
 impl<'a> Decal<'a> {
     fn new(b: &'a Skeleton, layer: &'a Surface, azimuth: f32, elevation: f32) -> Self {
+        Self::on(b, layer, Vec3::ZERO, SKULL, azimuth, elevation)
+    }
+
+    fn on(
+        b: &'a Skeleton,
+        layer: &'a Surface,
+        origin: Vec3,
+        radii: Vec3,
+        azimuth: f32,
+        elevation: f32,
+    ) -> Self {
         let (s, c) = elevation.sin_cos();
         let dir = vec3(azimuth.sin() * c, s, azimuth.cos() * c);
-        let center = dir / (dir / SKULL).length();
-        let normal = (center / (SKULL * SKULL)).normalize();
+        let center = dir / (dir / radii).length();
+        let normal = (center / (radii * radii)).normalize();
         let right = Vec3::Y.cross(normal).normalize();
         let up = normal.cross(right);
         let facing = project((b.head_axes * normal).normalize()).z;
         Self {
             b,
             layer,
+            origin,
+            radii,
             center,
             right,
             up,
@@ -115,12 +131,17 @@ impl<'a> Decal<'a> {
         }
     }
 
-    fn point(&self, d: Vec2) -> Option<Vec2> {
+    fn local(&self, d: Vec2) -> Vec3 {
         let q = self.center + self.right * d.x + self.up * d.y;
-        let q = q / (q / SKULL).length();
+        self.origin + q / (q / self.radii).length()
+    }
+
+    fn point(&self, d: Vec2) -> Option<Vec2> {
+        let q = self.local(d);
         let at = self.b.head + self.b.head_axes * q;
-        let normal = (self.b.head_axes * (q / (SKULL * SKULL))).normalize();
-        (project(normal).z > 0.04 && self.layer.visible(at)).then(|| screen(at))
+        let normal =
+            (self.b.head_axes * ((q - self.origin) / (self.radii * self.radii))).normalize();
+        (project(normal).z > 0.04 && self.layer.visible(at, true)).then(|| screen(at))
     }
 
     fn trace<const N: usize>(
@@ -231,25 +252,28 @@ fn maine_eye(brush: &mut Brush, eye: &Decal, p: &Pose, sign: f32) {
     eye.trace(brush, corner, EYELINER, width * 0.76, true);
 }
 
-/// Fan out in head space, then taper the projected strand to a hairline
-/// without letting a hidden root or a paw in front leave a floating tip.
+/// Fan out in head space, then taper the projected strand to a hairline.
+/// A far whisker can emerge from behind the cheek; a paw hides the whole root.
 fn whisker(brush: &mut Brush, pad: &Decal, sign: f32, band: f32, length: f32) {
-    let root = vec2(3. * sign, band * 1.15);
-    if pad.point(root).is_none() {
+    let root = vec2(4.15 * sign, band * 1.15);
+    let start = pad.b.head + pad.b.head_axes * pad.local(root);
+    if !pad.layer.visible(start, true) {
         return;
     }
-    let start = pad.center + pad.right * root.x + pad.up * root.y;
     const N: usize = 13;
     let mut points = [Vec2::ZERO; N];
     let mut count = 0;
-    for (i, pt) in points.iter_mut().enumerate() {
+    for i in 0..N {
         let t = i as f32 / (N - 1) as f32;
-        let along = vec3(sign * length, 5.4 * band + 3. - t * 5., 6.5);
-        let at = pad.b.head + pad.b.head_axes * (start + along * t);
-        if !pad.layer.visible(at) {
+        let along = vec3(sign * length, 5.4 * band + 3. - t * 5., 4.8);
+        let at = start + pad.b.head_axes * (along * t);
+        if !pad.layer.visible(at, false) {
+            if count == 0 {
+                continue;
+            }
             break;
         }
-        *pt = screen(at);
+        points[count] = screen(at);
         count += 1;
     }
     if count < 2 {
@@ -268,10 +292,17 @@ fn whisker(brush: &mut Brush, pad: &Decal, sign: f32, band: f32, length: f32) {
     }
 }
 
-fn maine_muzzle(brush: &mut Brush, layer: &Surface, b: &Skeleton, mouth: f32) {
+fn maine_muzzle<'a>(
+    brush: &mut Brush,
+    layer: &'a Surface,
+    b: &'a Skeleton,
+    mouth: f32,
+) -> (Decal<'a>, f32) {
+    let view = b.head_axes.transpose() * vec3(0., ELEV_SIN, ELEV_COS);
+    let visibility = smooth((view.z + 0.47) / 0.35);
     for sign in [-1., 1.] {
-        let pad = Decal::new(b, layer, sign * 0.42, -0.48);
-        brush.alpha = smooth((pad.facing - 0.04) / 0.26);
+        let pad = Decal::on(b, layer, whisker_pad(sign), PAD_RADII, sign * 0.88, 0.);
+        brush.alpha = visibility * smooth((pad.facing + 0.18) / 0.42);
         if brush.alpha < 0.01 {
             continue;
         }
@@ -289,19 +320,33 @@ fn maine_muzzle(brush: &mut Brush, layer: &Surface, b: &Skeleton, mouth: f32) {
             whisker(brush, &pad, sign, band, length);
         }
     }
-    let nose = Decal::new(b, layer, 0., -0.425);
-    brush.alpha = smooth((nose.facing - 0.045) / 0.19);
+    // Wrap the marks partway around the near side of the snout. At a
+    // tangent, the pink nose and one corner of the smile still read.
+    let side = view.x.atan2(view.z.max(0.));
+    let nose = Decal::on(
+        b,
+        layer,
+        NOSE_TIP,
+        NOSE_RADII + Vec3::splat(0.2),
+        side * 0.94,
+        0.,
+    );
+    let muzzle = Decal::on(
+        b,
+        layer,
+        vec3(0., -11.45, 20.),
+        vec3(10., 10., 7.5),
+        side * 0.4,
+        0.,
+    );
+    brush.alpha = visibility;
     if mouth < 0.08 {
-        nose.trace(
-            brush,
-            [vec2(0., -1.3), vec2(0., -3.12)],
-            TABBY_INK,
-            0.62,
-            false,
-        );
+        if let (Some(tip), Some(lip)) = (nose.point(vec2(0., -1.25)), muzzle.point(Vec2::ZERO)) {
+            brush.path(&[tip, lip], TABBY_INK, 0.62, false);
+        }
         for sign in [-1., 1.] {
-            let lip = ring::<10>(|t| vec2(4.4 * sign * t, -3.06 - (t * 2.8).sin() * 0.58));
-            nose.trace(brush, lip, [107, 81, 76], 0.55, false);
+            let lip = ring::<14>(|t| vec2(7.6 * sign * t, -(t * 3.7).sin() * 1.15));
+            muzzle.trace(brush, lip, LIP, 0.68, false);
         }
     }
     let leather = [
@@ -326,6 +371,7 @@ fn maine_muzzle(brush: &mut Brush, layer: &Surface, b: &Skeleton, mouth: f32) {
         ];
         nose.trace(brush, nostril, TABBY_INK, 0.56, false);
     }
+    (muzzle, visibility)
 }
 
 fn face(brush: &mut Brush, layer: &Surface, b: &Skeleton, p: &Pose, coat: CatCoat) {
@@ -392,12 +438,10 @@ fn face(brush: &mut Brush, layer: &Surface, b: &Skeleton, p: &Pose, coat: CatCoa
             true,
         );
     }
-    if maine {
-        maine_muzzle(brush, layer, b, p.mouth);
-    }
+    let muzzle = maine.then(|| maine_muzzle(brush, layer, b, p.mouth));
     if p.mouth > 0.03 {
-        let m = Decal::new(b, layer, 0., if maine { -0.585 } else { -0.3 });
-        brush.alpha = smooth((m.facing - 0.06) / 0.18);
+        let (m, visibility) = muzzle.unwrap_or_else(|| (Decal::new(b, layer, 0., -0.3), 1.));
+        brush.alpha = visibility * smooth((m.facing - 0.06) / 0.18);
         let w = (2.8 + 5.2 * p.mouth.sqrt()) * if maine { 0.78 } else { 1. };
         let h = if maine { 7.6 } else { 12.5 } * p.mouth;
         let lip = if maine { 0. } else { 1.8 };
@@ -702,6 +746,21 @@ mod tests {
         let [(focus, gaze), turned] = marks(1.);
         assert!(focus > rest && gaze > x + 0.5);
         assert_eq!(lids, turned);
+    }
+
+    #[test]
+    fn maine_profiles_keep_a_pink_nose_and_a_mouth_line() {
+        for yaw in [0., std::f32::consts::PI] {
+            let mut s = CatWorld::new(PhysicsParams::default()).snapshot();
+            s.coat = CatCoat::MaineCoon;
+            s.yaw = yaw;
+            s.action_progress = 0.1;
+            let mut rig = ProceduralCatRig::new();
+            let pixels = rig.render_frame(&s).as_chunks::<4>().0;
+            let count = |color: Rgb| pixels.iter().filter(|p| p[..3] == color).count();
+            assert!(count(NOSE) >= 3, "nose lost in profile at {yaw}");
+            assert!(count(LIP) >= 2, "lip lost in profile at {yaw}");
+        }
     }
 
     #[test]

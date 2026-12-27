@@ -23,6 +23,16 @@ const CENTER: Vec2 = vec2(RIG_TEX_SIZE as f32 * 0.5, GROUND_Y * 2.);
 const ELEV_COS: f32 = 0.927_183_9;
 const SKULL: Vec3 = vec3(26., 20., 21.5);
 
+// The Maine Coon's muzzle and its facial marks use the same head-local
+// landmarks. Positive Z points forwards, towards the tip of the nose.
+const NOSE_TIP: Vec3 = vec3(0., -6.65, 28.1);
+const NOSE_RADII: Vec3 = vec3(3., 1.9, 1.8);
+const PAD_RADII: Vec3 = vec3(7.1, 5.35, 7.35);
+
+fn whisker_pad(sign: f32) -> Vec3 {
+    vec3(4.15 * sign, -9.75, 20.1)
+}
+
 fn project(world: Vec3) -> Vec3 {
     vec3(
         world.x,

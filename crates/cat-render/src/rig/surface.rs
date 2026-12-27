@@ -41,12 +41,12 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-    pub(super) fn visible(&self, at: Vec3) -> bool {
+    pub(super) fn visible(&self, at: Vec3, on_head: bool) -> bool {
         let point = screen(at);
         let index = point.y as usize * SIDE + point.x as usize;
         self.field
             .get(index)
-            .is_some_and(|px| px.part == Part::Head || px.depth < project(at).z + 0.5)
+            .is_some_and(|px| (on_head && px.part == Part::Head) || px.depth < project(at).z + 0.5)
     }
     pub(super) fn new() -> Self {
         Self {
@@ -130,7 +130,8 @@ impl Surface {
         }
     }
 
-    fn shapes(&mut self, b: &Skeleton, p: &Pose, coat: CatCoat) {
+    fn shapes(&mut self, ink: &Fur<'_>) {
+        let (b, p, coat) = (ink.b, ink.p, ink.coat);
         let distance = b.chest.distance(b.pelvis);
         let spine = b.spine_control();
         let mut girth = (28. / distance.max(8.)).sqrt().sqrt().clamp(0.93, 1.13);
@@ -229,8 +230,8 @@ impl Surface {
             0.,
         );
         self.shadow(b.head, 19., p);
-        if self.longhair {
-            self.long_coat(b, p);
+        if let Some(frame) = &ink.longhair {
+            self.long_coat(b, frame, p.mouth);
             return;
         }
         // Taper the ears from thick bases into soft points. Distribute
@@ -274,6 +275,7 @@ impl Surface {
         let smooth = avg / 256.;
         let weight = match px.part {
             Part::Tail | Part::Ruff => 0.24,
+            Part::Ear if self.longhair && px.along > 0.85 => 0.32,
             Part::Ear if px.along < 0.12 => 0.48,
             _ => 1.,
         };
@@ -282,9 +284,9 @@ impl Surface {
 
     pub(super) fn draw(&mut self, out: &mut Pixmap, b: &Skeleton, p: &Pose, coat: CatCoat) {
         self.field.fill(EMPTY);
-        self.longhair = coat == CatCoat::MaineCoon;
-        self.shapes(b, p, coat);
         let ink = Fur::new(b, coat, p);
+        self.longhair = ink.longhair.is_some();
+        self.shapes(&ink);
         for (index, rgba) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let pixel = self.field[index];
             let edge = self.contour(index);
@@ -304,15 +306,8 @@ impl Surface {
                     q.y * ELEV_SIN + pixel.depth * ELEV_COS,
                 );
                 let mut fur = ink.color(pixel, pos);
-                if self.longhair && index >= 6 * SIDE && (6..SIDE - 6).contains(&(index % SIDE)) {
-                    // A little soft contact shade where the chin meets the
-                    // collar or a paw lies across the chest.
-                    let shade =
-                        |other: usize| smooth((self.field[other].depth - pixel.depth - 0.6) * 0.16);
-                    let top = shade(index - 6 * SIDE);
-                    let left = shade(index - 6);
-                    let right = shade(index + 6);
-                    fur *= 1. - 0.13 * top - 0.076 * left - 0.05 * right;
+                if self.longhair {
+                    fur = self.coat_light(index, pixel, fur);
                 }
                 // Only draw a fine seam at a real occlusion, never around
                 // every individual bone or where two surfaces merge.
@@ -330,7 +325,7 @@ impl Surface {
                             rim = rim.max(smooth((pixel.depth - other.depth - 3.) / 8.));
                         }
                     }
-                    fur = fur.lerp(ink.rim, rim * if self.longhair { 0.32 } else { 0.95 });
+                    fur = fur.lerp(ink.rim, rim * if self.longhair { 0.14 } else { 0.95 });
                 }
                 rgb = rgb.lerp(fur, coverage);
             }
@@ -405,7 +400,7 @@ impl<'a> Fur<'a> {
     fn new(b: &'a Skeleton, coat: CatCoat, p: &'a Pose) -> Self {
         let (base, rim) = match coat {
             CatCoat::Black => (Vec3::splat(5.), Vec3::splat(65.)),
-            CatCoat::MaineCoon => (vec3(171., 168., 168.), vec3(71., 64., 63.)),
+            CatCoat::MaineCoon => (vec3(178., 173., 180.), vec3(71., 64., 63.)),
             CatCoat::Orange => (vec3(238., 142., 53.), vec3(180., 82., 15.)),
             CatCoat::Tuxedo => (vec3(24., 27., 34.), vec3(72., 78., 92.)),
             CatCoat::Calico => (vec3(252., 247., 238.), vec3(214., 202., 184.)),

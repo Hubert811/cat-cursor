@@ -1,6 +1,13 @@
 /target
 /dist
 config.toml
+!/examples/galleon/config.toml
+!/examples/galleon-cel/config.toml
 *.log
 .DS_Store
 Thumbs.db
+
+__pycache__/
+.venv/
+/workshop/heron.json
+/workshop/tunnel.json

@@ -77,13 +77,13 @@ impl Direction8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CatCoat {
-    #[default]
     Black,
     Orange,
     Tuxedo,
     Calico,
     Siamese,
     White,
+    #[default]
     #[serde(alias = "mainecoon", alias = "maine-coon")]
     MaineCoon,
 }
@@ -117,17 +117,9 @@ impl CatCoat {
 
     pub const fn localized_name(self, locale: Locale) -> &'static str {
         match self {
-            Self::Black => locale.text(
-                "小黑猫（原版经典）",
-                "黒猫（クラシック）",
-                "Black Cat (Classic)",
-            ),
-            Self::Orange => locale.text(
-                "橘猫条纹（原版橘猫）",
-                "茶トラ（オリジナル）",
-                "Orange Tabby (Original)",
-            ),
-            Self::Tuxedo => locale.text("奶牛猫（黑白礼服）", "白黒猫（タキシード）", "Tuxedo Cat"),
+            Self::Black => locale.text("小黑猫", "黒猫", "Black Cat"),
+            Self::Orange => locale.text("橘猫", "茶トラ", "Orange Tabby"),
+            Self::Tuxedo => locale.text("奶牛猫", "白黒猫", "Tuxedo Cat"),
             Self::Calico => locale.text("三花猫", "三毛猫", "Calico"),
             Self::Siamese => locale.text("暹罗猫", "シャム猫", "Siamese"),
             Self::White => locale.text(
@@ -145,13 +137,14 @@ impl CatCoat {
 
     pub fn from_name(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "black" => Self::Black,
             "orange" | "tabby" => Self::Orange,
             "tuxedo" | "cow" => Self::Tuxedo,
             "calico" | "tricolor" => Self::Calico,
             "siamese" => Self::Siamese,
             "white" => Self::White,
             "maine_coon" | "mainecoon" | "maine-coon" => Self::MaineCoon,
-            _ => Self::Black,
+            _ => Self::default(),
         }
     }
 }
@@ -176,18 +169,14 @@ impl DotMode {
 
     pub const fn localized_name(self, locale: Locale) -> &'static str {
         match self {
-            Self::Off => locale.text(
-                "关闭（推荐，不遮挡系统光标）",
-                "オフ（推奨、カーソルを隠さない）",
-                "Off (Recommended)",
-            ),
+            Self::Off => locale.text("关闭", "オフ", "Off"),
             Self::Smart => locale.text(
-                "智能淡入（小猫落后时提示）",
-                "自動（猫が遅れたときに表示）",
-                "Auto (When the Cat Falls Behind)",
+                "桌宠落后时显示",
+                "遅れたときに表示",
+                "When the Character Falls Behind",
             ),
             Self::Always => locale.text(
-                "常驻高对比度圆点",
+                "始终显示（高对比度）",
                 "常に表示（高コントラスト）",
                 "Always On (High Contrast)",
             ),

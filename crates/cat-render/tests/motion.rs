@@ -1,10 +1,15 @@
 //! Inspect the actual composited texture, including the outline, at 2x.
-use cat_core::{CatAction, CatWorld, PhysicsParams, RenderState};
+use cat_core::{CatAction, CatCoat, CatWorld, PhysicsParams, RenderState};
 use cat_render::rig::{ProceduralCatRig, RIG_TEX_SIZE};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 fn frame(action: CatAction, yaw: f32, phase: f32) -> Vec<u8> {
+    frame_with_coat(CatCoat::default(), action, yaw, phase)
+}
+
+fn frame_with_coat(coat: CatCoat, action: CatAction, yaw: f32, phase: f32) -> Vec<u8> {
     let s = RenderState {
+        coat,
         action,
         yaw,
         action_progress: phase,
@@ -42,7 +47,7 @@ fn sleep_folds_the_body_down_against_the_ground() {
 #[test]
 fn rolling_turns_the_face_away_before_it_comes_back_into_view() {
     let amber = |phase| {
-        frame(CatAction::Roll, FRAC_PI_2, phase)
+        frame_with_coat(CatCoat::Black, CatAction::Roll, FRAC_PI_2, phase)
             .as_chunks::<4>()
             .0
             .iter()
@@ -79,7 +84,7 @@ fn fast_runs_and_turns_fit_in_the_texture() {
 #[test]
 fn turning_away_hides_both_eyes() {
     let amber = |yaw| {
-        frame(CatAction::Idle, yaw, 0.0)
+        frame_with_coat(CatCoat::Black, CatAction::Idle, yaw, 0.0)
             .as_chunks::<4>()
             .0
             .iter()
@@ -144,7 +149,6 @@ fn tabby_keeps_its_head_stripes_when_facing_away() {
 
 #[test]
 fn maine_coon_has_a_full_tail_and_ear_tufts_in_silhouette() {
-    use cat_core::CatCoat;
     let mask = |coat, yaw, action| {
         let s = RenderState {
             coat,
@@ -198,7 +202,6 @@ fn maine_coon_has_a_full_tail_and_ear_tufts_in_silhouette() {
 
 #[test]
 fn extended_plume_fits_at_full_stride_in_both_directions() {
-    use cat_core::CatCoat;
     let side = RIG_TEX_SIZE as usize;
     for yaw in [0., PI] {
         let mut state = CatWorld::new(Default::default()).snapshot();

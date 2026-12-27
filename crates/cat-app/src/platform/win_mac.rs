@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use winit::{
     window::{Window, WindowAttributes, WindowId, WindowLevel},
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, activate_skin};
 use crate::tray::{TrayCommand, TrayController};
 
 #[cfg(target_os = "windows")]
@@ -45,7 +45,9 @@ struct WinMacApp {
     #[cfg(target_os = "windows")]
     window_origin_logical: (f32, f32),
     #[cfg(target_os = "macos")]
-    active_display: Option<macos_display::Display>,
+    layout: Option<macos_display::Layout>,
+    #[cfg(target_os = "macos")]
+    retry_displays_after: Option<Instant>,
     scale_factor: f32,
     last_tick: Instant,
 
@@ -59,7 +61,6 @@ impl WinMacApp {
         let mut world = CatWorld::new(config.to_physics_params());
         world.show_cat = config.display.show_cat;
         world.dot_mode = config.resolved_dot_mode();
-        world.coat = config.resolved_coat();
         let dot_style = config.to_dot_style();
         Self {
             config,
@@ -75,7 +76,9 @@ impl WinMacApp {
             #[cfg(target_os = "windows")]
             window_origin_logical: (0.0, 0.0),
             #[cfg(target_os = "macos")]
-            active_display: None,
+            layout: None,
+            #[cfg(target_os = "macos")]
+            retry_displays_after: None,
             scale_factor: 1.0,
             last_tick: Instant::now(),
             #[cfg(target_os = "macos")]
@@ -83,34 +86,19 @@ impl WinMacApp {
         }
     }
 
+    fn load_skin(&mut self) -> SkinSource {
+        self.config
+            .load_skin(&mut self.world, self.config_path.as_deref())
+    }
+
     fn create_overlay(
-        &self,
+        &mut self,
         event_loop: &ActiveEventLoop,
         attrs: WindowAttributes,
     ) -> Result<(Arc<Window>, DesktopRenderer), String> {
-        let create_window = || -> Result<Arc<Window>, String> {
-            let window = event_loop.create_window(attrs.clone()).map_err(|err| {
-                tr_format!(
-                    "创建透明悬浮窗口失败：{err}",
-                    "透明なオーバーレイウィンドウを作成できませんでした：{err}",
-                    "Could not create the transparent overlay window: {err}"
-                )
-            })?;
-            window.set_cursor_hittest(false).map_err(|err| {
-                tr_format!(
-                    "无法启用鼠标穿透：{err}",
-                    "マウスのクリック透過を有効にできませんでした：{err}",
-                    "Could not enable mouse click-through: {err}"
-                )
-            })?;
-            #[cfg(target_os = "macos")]
-            macos_native::configure_overlay_window(&window);
-            Ok(Arc::new(window))
-        };
+        let create_window = || create_overlay_window(event_loop, attrs.clone());
         let window = create_window()?;
-        let base_dir = self.config_path.as_deref().and_then(Path::parent);
-        let load_skin = || self.config.load_skin(base_dir);
-        let gpu = create_gpu_renderer(&window, load_skin);
+        let gpu = create_gpu_renderer(&window, || self.load_skin());
         #[cfg(target_os = "macos")]
         return Ok((window, gpu?));
 
@@ -126,7 +114,7 @@ impl WinMacApp {
                     "Using a Windows layered bitmap for transparency"
                 ));
                 let fresh = create_window()?;
-                let renderer = DesktopRenderer::layered(&fresh, load_skin())?;
+                let renderer = DesktopRenderer::layered(&fresh, self.load_skin())?;
                 Ok((fresh, renderer))
             }
         }
@@ -140,16 +128,17 @@ impl WinMacApp {
         self.world.set_scale(self.world.params.cat_scale);
         self.world.show_cat = self.config.display.show_cat;
         self.world.dot_mode = self.config.resolved_dot_mode();
-        self.world.coat = self.config.resolved_coat();
         self.dot_style = self.config.to_dot_style();
+        let skin = self.load_skin();
         if let Some(renderer) = self.renderer.as_mut() {
-            let base_dir = self.config_path.as_deref().and_then(Path::parent);
-            renderer.reload_skin(self.config.load_skin(base_dir));
+            renderer.reload_skin(skin);
         }
-        if let Some(tray) = self.tray.as_ref() {
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_visible(self.world.show_cat);
             tray.set_active_coat(self.world.coat);
             tray.set_active_dot_mode(self.world.dot_mode);
             tray.set_active_language(self.config.display.language, self.world.params.cat_scale);
+            tray.sync_skin(&self.config);
         }
     }
 
@@ -181,32 +170,114 @@ impl WinMacApp {
 
     #[cfg(target_os = "macos")]
     fn pointer_moved(&mut self, x: f32, y: f32) {
-        let Some(hit) = macos_display::at(x, y) else {
-            return;
-        };
-        let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
-            return;
-        };
-        let display = hit.display;
-        let (x, y) = hit.local;
-        // A single transparent window and Metal surface follow the active
-        // screen. Avoid a virtual desktop texture spanning different DPIs.
-        macos_native::fit_overlay(window, display.frame);
-        self.scale_factor = display.scale;
-        let (width, height) = display.pixel_size();
-        renderer.resize(width, height, display.scale);
-        let (left, top, w, h) = hit.safe_area;
-        renderer.set_safe_area(left, top, w, h);
-
-        if self.active_display != Some(display) {
-            self.active_display = Some(display);
-            let (w, h) = renderer.viewport_logical();
-            self.world.switch_screen(w, h, x, y);
-            renderer.reset_motion();
-        } else {
+        if let Some((x, y)) = self.layout.as_ref().and_then(|l| l.point(x, y)) {
             self.world.push_input(GlobalInput::PointerMove { x, y });
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn sync_displays(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        // Keep the primary usable while a newly connected monitor is still
+        // negotiating a drawable. Don't probe a failed surface every frame.
+        let primary_only = self
+            .retry_displays_after
+            .is_some_and(|t| t > Instant::now());
+        let Some(layout) = macos_display::Layout::current(primary_only) else {
+            return Ok(());
+        };
+        if self.layout.as_ref() == Some(&layout) {
+            return Ok(());
+        }
+        let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
+            return Ok(());
+        };
+        // Changing the pointer's screen never changes this layout. In
+        // particular, don't resize, re-anchor or restart an animation on a
+        // click or on any of the samples either side of a shared edge.
+        if self
+            .layout
+            .as_ref()
+            .is_none_or(|l| l.displays != layout.displays)
+        {
+            let primary = layout.displays[0];
+            macos_native::fit_overlay(window, primary.frame);
+            let mut others = Vec::new();
+            for &display in &layout.displays[1..] {
+                let attrs = overlay_attributes().with_visible(false);
+                let extra = create_overlay_window(event_loop, attrs)?;
+                macos_native::fit_overlay(&extra, display.frame);
+                others.push((layout.view(display), extra));
+            }
+            renderer.set_displays(
+                layout.view(primary),
+                others
+                    .iter()
+                    .map(|(view, window)| (*view, Arc::clone(window))),
+            )?;
+            for (_, window) in others {
+                macos_native::show_overlay(&window);
+            }
+            self.world.set_bounds(layout.size.0, layout.size.1);
+            // A new coordinate origin is possible on hot-plug, e.g. when
+            // removing the leftmost display. Old coordinates then refer to
+            // a different part of the desktop, including any old footprints.
+            if self
+                .layout
+                .as_ref()
+                .is_some_and(|old| old.origin != layout.origin)
+                && let Some((x, y)) = macos_native::query_cursor_top_left_logical()
+                && let Some((x, y)) = layout.point(x, y)
+            {
+                self.world.switch_screen(layout.size.0, layout.size.1, x, y);
+                renderer.reset_motion();
+            }
+        }
+        renderer.set_work_areas(&layout.work_areas());
+        self.layout = Some(layout);
+        Ok(())
+    }
+}
+
+fn overlay_attributes() -> WindowAttributes {
+    let attrs = WindowAttributes::default()
+        .with_title("Custom Cursor")
+        .with_transparent(true)
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_window_level(WindowLevel::AlwaysOnTop);
+    #[cfg(target_os = "windows")]
+    let attrs = attrs.with_window_icon(
+        winit::window::Icon::from_rgba(crate::tray::app_icon_pixels(), 32, 32).ok(),
+    );
+    #[cfg(target_os = "macos")]
+    let attrs = {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        attrs.with_has_shadow(false).with_active(false)
+    };
+    attrs
+}
+
+fn create_overlay_window(
+    event_loop: &ActiveEventLoop,
+    attrs: WindowAttributes,
+) -> Result<Arc<Window>, String> {
+    let window = event_loop.create_window(attrs).map_err(|err| {
+        tr_format!(
+            "创建透明悬浮窗口失败：{err}",
+            "透明なオーバーレイウィンドウを作成できませんでした：{err}",
+            "Could not create the transparent overlay window: {err}"
+        )
+    })?;
+    window.set_cursor_hittest(false).map_err(|err| {
+        tr_format!(
+            "无法启用鼠标穿透：{err}",
+            "マウスのクリック透過を有効にできませんでした：{err}",
+            "Could not enable mouse click-through: {err}"
+        )
+    })?;
+    #[cfg(target_os = "macos")]
+    macos_native::configure_overlay_window(&window);
+    Ok(Arc::new(window))
 }
 
 fn create_gpu_renderer(
@@ -250,23 +321,11 @@ impl ApplicationHandler for WinMacApp {
             ),
         };
 
-        let attrs = WindowAttributes::default()
-            .with_title("cat-cursor")
-            .with_transparent(true)
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_window_level(WindowLevel::AlwaysOnTop)
+        let attrs = overlay_attributes()
             .with_position(pos)
             .with_inner_size(size);
-
         #[cfg(target_os = "windows")]
         let attrs = windows_startup::attributes(attrs);
-
-        #[cfg(target_os = "macos")]
-        let attrs = {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-            attrs.with_has_shadow(false).with_active(false)
-        };
 
         let (window, renderer) = match self.create_overlay(event_loop, attrs) {
             Ok(overlay) => overlay,
@@ -298,7 +357,7 @@ impl ApplicationHandler for WinMacApp {
             self.world.coat,
             self.world.dot_mode,
             self.world.params.cat_scale,
-            self.config.display.language,
+            &self.config,
         ));
         #[cfg(target_os = "windows")]
         {
@@ -331,9 +390,9 @@ impl ApplicationHandler for WinMacApp {
             scale = self.scale_factor,
             "{}",
             tr!(
-                "cat-cursor 透明置顶穿透窗口已启动",
-                "cat-cursor のクリックを透過する最前面ウィンドウを表示しました",
-                "Opened the always-on-top, click-through cat-cursor overlay"
+                "Custom Cursor 透明置顶穿透窗口已启动",
+                "Custom Cursor のクリックを透過する最前面ウィンドウを表示しました",
+                "Opened the always-on-top, click-through Custom Cursor overlay"
             )
         );
     }
@@ -390,20 +449,35 @@ impl ApplicationHandler for WinMacApp {
                     let (width, height) = renderer.viewport_logical();
                     self.world.set_bounds(width, height);
                 }
+                #[cfg(target_os = "macos")]
+                if let Err(err) = self.sync_displays(event_loop) {
+                    self.retry_displays_after = Some(Instant::now() + Duration::from_secs(5));
+                    warn!(%err, "{}", tr!(
+                        "无法更新桌面屏幕布局",
+                        "ディスプレイの配置を更新できませんでした",
+                        "Could not update display layout"
+                    ));
+                }
                 self.poll_platform_input();
                 let cmds = self
                     .tray
-                    .as_ref()
-                    .map(|t| t.poll_commands())
+                    .as_mut()
+                    .map(|t| t.poll_commands(&self.config, &mut self.config_path, &mut self.world))
                     .unwrap_or_default();
                 for cmd in cmds {
                     match cmd {
-                        TrayCommand::ToggleCat => self.world.show_cat = !self.world.show_cat,
+                        TrayCommand::ToggleCat => {
+                            self.world.show_cat = !self.world.show_cat;
+                            if let Some(tray) = &mut self.tray {
+                                tray.set_visible(self.world.show_cat);
+                            }
+                        }
                         TrayCommand::Preview(input) => self.world.push_input(input),
                         TrayCommand::SetLanguage(language) => {
                             self.config.set_language(language, &mut self.config_path);
-                            if let Some(tray) = &self.tray {
+                            if let Some(tray) = &mut self.tray {
                                 tray.set_active_language(language, self.world.params.cat_scale);
+                                tray.sync_skin(&self.config);
                             }
                         }
                         TrayCommand::SetScale(scale) => {
@@ -429,12 +503,13 @@ impl ApplicationHandler for WinMacApp {
                             );
                         }
                         TrayCommand::SetCoat(coat) => {
-                            self.world.coat = coat;
+                            let skin =
+                                activate_skin(&mut self.world, coat, SkinSource::ProceduralVector);
                             if let Some(renderer) = self.renderer.as_mut() {
-                                renderer.reload_skin(SkinSource::ProceduralVector);
+                                renderer.reload_skin(skin);
                             }
-                            if let Some(tray) = self.tray.as_ref() {
-                                tray.set_active_coat(coat);
+                            if let Some(tray) = self.tray.as_mut() {
+                                tray.use_temporary_coat(&mut self.config, coat);
                             }
                             info!(
                                 coat = coat.id(),
@@ -464,15 +539,7 @@ impl ApplicationHandler for WinMacApp {
                     match renderer.render(&snap, &self.dot_style, self.world.params.cat_scale) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            // On Windows, Resized already updates dimensions. Rebuild
-                            // even when the swapchain was lost at the same size.
-                            #[cfg(target_os = "windows")]
                             renderer.reconfigure_surface();
-                            #[cfg(target_os = "macos")]
-                            if let Some(win) = self.window.as_ref() {
-                                let s = win.inner_size();
-                                renderer.resize(s.width, s.height, self.scale_factor);
-                            }
                         }
                         Err(wgpu::SurfaceError::Timeout) => {}
                         Err(err) => {
@@ -704,6 +771,13 @@ mod macos_native {
             && window.frame() != frame
         {
             window.setFrame_display(frame, false);
+        }
+    }
+
+    pub fn show_overlay(window: &Window) {
+        if let Some(window) = ns_window(window) {
+            // Winit's set_visible(true) would also take keyboard focus.
+            window.orderFront(None);
         }
     }
 

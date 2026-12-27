@@ -1,15 +1,25 @@
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
+use crate::behavior::{Behavior, Event, Runtime, SleepTiming};
 use crate::motion::{Motion, Point, ease, smooth};
+use crate::pursuit::Pursuit;
 use crate::shake::Shake;
 use crate::{
-    CatAction, CatCoat, Direction8, DotMode, GlobalInput, MouseButton, PhysicsParams, RenderState,
+    CatAction, CatCoat, Direction8, DotMode, GlobalInput, MouseButton, MovementProfile,
+    PhysicsParams, RenderState,
 };
 
 const HIT: f32 = 0.4;
 const SEATED: f32 = 0.2775;
 const RISEN: f32 = 0.36;
+
+#[derive(Debug, Clone)]
+enum AfterWake {
+    Circle,
+    Scroll(f32),
+    Strike(CatAction, Option<crate::Reaction>),
+}
 
 #[derive(Debug, Clone, Default)]
 struct Wheel {
@@ -26,7 +36,6 @@ impl Wheel {
     fn input(&mut self, pixels: f32) {
         self.input += pixels.clamp(-600., 600.);
         self.direction = pixels.signum();
-        self.quiet = 0.16;
     }
 
     fn step(&mut self, dt: f32) -> bool {
@@ -93,6 +102,10 @@ pub struct CatWorld {
     pub coat: CatCoat,
     pointer: Pointer,
     motion: Motion,
+    pursuit: Pursuit,
+    watch_until: Option<f64>,
+    behavior: Option<Runtime>,
+    preview: Option<crate::PreviewClip>,
     wheel: Wheel,
     paws: Paws,
     shake: Shake,
@@ -101,6 +114,8 @@ pub struct CatWorld {
     purr_radius: f32,
     far_time: f32,
     fast_wake: bool,
+    after_wake: Option<AfterWake>,
+    wake_from_lie_down: Option<f32>,
     hop: f32,
     action: CatAction,
     anim_time: f32,
@@ -116,9 +131,13 @@ impl CatWorld {
             params,
             show_cat: true,
             dot_mode: DotMode::Off,
-            coat: CatCoat::Black,
+            coat: CatCoat::default(),
             pointer: Pointer::default(),
             motion: Motion::default(),
+            pursuit: Pursuit::default(),
+            watch_until: None,
+            behavior: None,
+            preview: None,
             wheel: Wheel::default(),
             paws: Paws::default(),
             shake: Shake::default(),
@@ -127,6 +146,8 @@ impl CatWorld {
             purr_radius: 0.,
             far_time: 0.,
             fast_wake: false,
+            after_wake: None,
+            wake_from_lie_down: None,
             hop: 0.,
             action: CatAction::Idle,
             anim_time: 0.,
@@ -134,6 +155,64 @@ impl CatWorld {
             idle: 0.,
             clock: 0.,
             dot_alpha: 0.,
+        }
+    }
+
+    /// Switching skins also discards pending reactions and cooldowns.
+    pub fn set_behavior(&mut self, behavior: Option<Behavior>) {
+        self.preview = None;
+        self.after_wake = None;
+        self.watch_until = None;
+        let replaced = self.behavior.as_ref().is_some_and(Runtime::replaces_scroll);
+        self.motion.turn_radius = behavior.as_ref().and_then(|b| b.turn_radius);
+        self.behavior = behavior.map(Runtime::new);
+        if replaced || self.behavior.as_ref().is_some_and(Runtime::replaces_scroll) {
+            self.wheel = Wheel::default();
+            if self.action == CatAction::Roll {
+                self.motion.cancel_turn();
+                self.start(self.motion.gait);
+            }
+        }
+        if self.pointer.last_move.is_some() {
+            self.emit(Event::Spawn);
+        }
+    }
+
+    /// Show a single clip while normal movement and input continue.
+    pub fn preview_clip(&mut self, name: &str, seconds: f32) -> Result<(), String> {
+        if name.trim().is_empty() || name.len() > 64 || !(0.01..=60.).contains(&seconds) {
+            return Err("preview requires a 1..=64 byte name and seconds in 0.01..=60".into());
+        }
+        let mut bytes = [0; 64];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        self.preview = Some(crate::PreviewClip {
+            name: bytes,
+            len: name.len() as u8,
+            seconds,
+            elapsed: 0.,
+        });
+        Ok(())
+    }
+
+    pub fn set_movement(&mut self, movement: MovementProfile) {
+        if movement.validate().is_ok() {
+            self.motion.movement = movement;
+        }
+    }
+
+    pub fn movement(&self) -> MovementProfile {
+        self.motion.movement
+    }
+
+    pub fn mood(&self) -> &str {
+        self.behavior.as_ref().map_or("calm", |b| &b.mood)
+    }
+
+    fn emit(&mut self, event: Event) {
+        if let Some(runtime) = &mut self.behavior {
+            let distance = (self.pointer.pos - self.motion.pos).len();
+            let energy = self.pursuit.energy(runtime.personality());
+            runtime.fire(event, self.clock, self.pointer.pos, energy, distance);
         }
     }
 
@@ -152,14 +231,23 @@ impl CatWorld {
         }
         let mut next = Self {
             clock: self.clock,
+            pursuit: std::mem::take(&mut self.pursuit),
             coat: self.coat,
             show_cat: self.show_cat,
             dot_mode: self.dot_mode,
             ..Self::new(self.params.clone())
         };
+        next.motion.movement = self.motion.movement;
+        next.motion.turn_radius = self.motion.turn_radius;
         next.set_bounds(width, height);
         let local = Point(x, y);
         next.move_pointer(local);
+        next.behavior = self.behavior.take();
+        if self.pointer.last_move.is_none() {
+            next.emit(Event::Spawn);
+        } else if let Some(runtime) = &mut next.behavior {
+            runtime.reset_screen();
+        }
         if self.paws.drag_origin.is_some() {
             next.paws.drag_origin = Some(local);
             if self.action == CatAction::Stretch {
@@ -184,36 +272,64 @@ impl CatWorld {
         self.pointer.pos + Point(x, y)
     }
 
+    fn sleep_timing(&self) -> Option<SleepTiming> {
+        self.behavior.as_ref().and_then(Runtime::sleep_timing)
+    }
+
     fn start(&mut self, action: CatAction) {
+        let changed = self.action != action;
+        self.wake_from_lie_down = (self.action == CatAction::LieDown
+            && action == CatAction::WakeUp)
+            .then_some(self.anim_time);
+        if self.action == CatAction::WakeUp {
+            self.after_wake = None;
+        }
         if matches!(self.action, CatAction::Purr360 | CatAction::SpinFall) {
             self.cooldown = self.clock + 1.2;
             self.shake.reset(self.pointer.pos, self.clock);
         }
         self.action = action;
         self.anim_time = 0.;
-        self.progress = if action == CatAction::LieDown {
+        self.progress = if action == CatAction::LieDown && self.sleep_timing().is_none() {
             SEATED
         } else {
             0.
         };
         self.paws.hit_at = None;
+        if (changed || matches!(action, CatAction::Loading | CatAction::Meow))
+            && !(action == CatAction::Walk && self.motion.resting())
+            && let Some(event) = Event::for_action(action)
+        {
+            self.emit(event);
+        }
     }
 
     fn reset_idle(&mut self) {
+        if let Some(runtime) = &mut self.behavior {
+            runtime.reset_hover();
+        }
         self.idle = 0.;
         self.pointer.resting_at = self.pointer.pos;
     }
 
     pub fn push_input(&mut self, input: GlobalInput) {
         use CatAction::*;
+        if !matches!(input, GlobalInput::PointerMove { .. }) {
+            self.watch_until = None;
+            if let Some(runtime) = &mut self.behavior {
+                runtime.reset_circle();
+            }
+        }
         match input {
             GlobalInput::PointerMove { x, y } if x.is_finite() && y.is_finite() => {
                 self.move_pointer(Point(x, y))
             }
             GlobalInput::MouseUp(MouseButton::Left) => {
-                self.paws.drag_origin = None;
-                if self.action == Stretch {
+                if self.paws.drag_origin.take().is_some() {
                     self.reset_idle();
+                }
+                if self.action == Stretch {
+                    self.emit(Event::DragEnd);
                     self.start(self.motion.gait);
                 }
             }
@@ -226,14 +342,7 @@ impl CatWorld {
                     delta_x
                 };
                 if amount.is_finite() && amount.abs() > 0.01 {
-                    self.reset_idle();
-                    self.wheel.input(amount);
-                    if !self.action.is_striking()
-                        && self.paws.queue.is_empty()
-                        && self.action != Roll
-                    {
-                        self.start_roll();
-                    }
+                    self.scroll(amount);
                 }
             }
             GlobalInput::Loading(false) if self.action == Loading => {
@@ -255,6 +364,56 @@ impl CatWorld {
         }
     }
 
+    fn wake_for_input(&mut self) {
+        if self.action.is_resting() {
+            if let Some(runtime) = &mut self.behavior {
+                runtime.resume_motion();
+            }
+            self.fast_wake = false;
+            self.start(CatAction::WakeUp);
+        }
+    }
+
+    fn scroll(&mut self, amount: f32) {
+        use CatAction::*;
+        self.reset_idle();
+        let event = if amount < 0. {
+            Event::ScrollUp
+        } else {
+            Event::ScrollDown
+        };
+        let new_gesture = self.wheel.quiet == 0.;
+        self.wheel.quiet = 0.16;
+        let replaces = self.behavior.as_ref().is_some_and(Runtime::replaces_scroll);
+        if (replaces || self.sleep_timing().is_some())
+            && matches!(self.action, LieDown | Sleep | WakeUp)
+        {
+            if new_gesture && matches!(self.after_wake, None | Some(AfterWake::Circle)) {
+                self.wake_for_input();
+                self.after_wake = Some(AfterWake::Scroll(amount));
+            }
+            return;
+        }
+        if replaces {
+            // Momentum packets and reversals belong to the first gesture.
+            if !new_gesture || self.behavior.as_ref().is_some_and(Runtime::playing_scroll) {
+                return;
+            }
+            if self.action == Sit {
+                self.start(Idle);
+            }
+            self.emit(event);
+            return;
+        }
+        if new_gesture || self.wheel.direction != amount.signum() {
+            self.emit(event);
+        }
+        self.wheel.input(amount);
+        if !self.action.is_striking() && self.paws.queue.is_empty() && self.action != Roll {
+            self.start_roll();
+        }
+    }
+
     fn move_pointer(&mut self, pos: Point) {
         use CatAction::*;
         let previous = self.pointer.pos;
@@ -262,9 +421,11 @@ impl CatWorld {
         let Some(last) = self.pointer.last_move else {
             self.pointer.last_move = Some(self.clock);
             self.pointer.samples.push_back((self.clock, pos));
+            self.pursuit.reset(pos);
             self.motion.start(self.target(), self.params.scale());
             self.shake.reset(pos, self.clock);
             self.reset_idle();
+            self.emit(Event::Spawn);
             return;
         };
         if pos == previous {
@@ -274,14 +435,46 @@ impl CatWorld {
         if self.action == SpinFall {
             return;
         }
+        if self.behavior.as_ref().is_some_and(Runtime::playing_circle) {
+            // Keep only the latest destination. Neither the eyes nor the
+            // route should replay all those turns after the reaction.
+            self.pursuit.reset(self.pursuit.position());
+            self.pursuit.record(pos);
+            self.shake.reset(pos, self.clock);
+            return;
+        }
         let drift = (pos - self.pointer.resting_at).len();
+        if let Some(paw) = self.motion.leave_rest(pos) {
+            let (x, y) = self.params.anchor_offset;
+            self.pursuit.reset(paw - Point(x, y));
+        }
+        self.pursuit.record(pos);
+        // A watch belongs to one departure, not to each sample. Keep the
+        // real trail and focus while the feet stay planted on the ground.
+        if self.watch_until.is_none()
+            && (matches!(self.action, Idle | Sit)
+                || (matches!(self.action, LieDown | Sleep | WakeUp)
+                    && self.sleep_timing().is_none()))
+            && self.motion.settled()
+            && !self.motion.resting()
+            && !self.pursuit.active()
+            && self.paws.drag_origin.is_none()
+            && self.paws.queue.is_empty()
+            && (pos - self.pursuit.position()).len() > 10.
+            && let Some(runtime) = &self.behavior
+            && runtime.personality().watch_secs > 0.
+        {
+            self.watch_until = Some(self.clock + f64::from(runtime.personality().watch_secs));
+        }
         let jump =
             (pos - previous).len() > 150. && (self.clock - last > 0.07 || !self.pointer.moved);
         self.pointer.moved = true;
         if jump {
-            self.motion.dash_to(self.target(), self.params.scale());
             self.pointer.samples.clear();
             self.shake.reset(pos, self.clock);
+            if let Some(runtime) = &mut self.behavior {
+                runtime.reset_circle();
+            }
         } else if self.clock - last > 0.6 {
             self.shake.reset(previous, self.clock);
         }
@@ -291,28 +484,57 @@ impl CatWorld {
             _ => 2.5,
         };
         if drift > threshold {
+            if let Some(runtime) = &mut self.behavior {
+                runtime.resume_motion();
+            }
             self.motion.cancel_turn();
             match self.action {
                 Loading | Sit => self.start(Idle),
-                LieDown if self.progress < SEATED + 0.12 => self.start(Idle),
+                LieDown if self.sleep_timing().is_none() && self.progress < SEATED + 0.12 => {
+                    self.start(Idle)
+                }
                 Sleep | LieDown => {
-                    self.fast_wake = drift > 26.;
-                    self.hop = if self.fast_wake { 0.3 } else { 0. };
+                    self.fast_wake = drift > 26. && self.sleep_timing().is_none();
+                    self.hop = if self.fast_wake && self.watch_until.is_none() {
+                        0.3
+                    } else {
+                        0.
+                    };
                     self.start(WakeUp);
                 }
-                WakeUp if !self.fast_wake && drift > 26. => self.fast_wake = true,
+                WakeUp if drift > 26. && self.sleep_timing().is_none() => self.fast_wake = true,
                 _ => {}
             }
             if self.action != WakeUp {
                 self.reset_idle();
             }
         }
-        if self
-            .paws
-            .drag_origin
-            .is_some_and(|start| (pos - start).len() > 10.)
-            && self.action != Stretch
+        let rising = self.action == WakeUp && self.sleep_timing().is_some();
+        if (rising || matches!(self.action, Idle | Walk | Run))
+            && self.clock >= self.cooldown
+            && self.after_wake.is_none()
+            && self.paws.drag_origin.is_none()
+            && self.paws.queue.is_empty()
+            && let Some(runtime) = &mut self.behavior
         {
+            match runtime.circle_at(pos, self.clock) {
+                // Two halves of an ellipse can resemble alternating strokes.
+                1 => self.shake.reset(pos, self.clock),
+                2 => {
+                    if rising {
+                        self.after_wake = Some(AfterWake::Circle);
+                    } else {
+                        self.react_to_circle();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if rising {
+            return;
+        }
+        if self.dragging() && self.action != Stretch {
             self.paws.queue.clear();
             self.wheel = Wheel::default();
             self.start(Stretch);
@@ -334,6 +556,23 @@ impl CatWorld {
         }
     }
 
+    fn react_to_circle(&mut self) {
+        self.emit(Event::Circle);
+        if self.behavior.as_ref().is_some_and(Runtime::playing_circle) {
+            self.watch_until = None;
+            self.shake.reset(self.pointer.pos, self.clock);
+            let (x, y) = self.params.anchor_offset;
+            self.pursuit.reset(self.motion.plant() - Point(x, y));
+            self.pursuit.record(self.pointer.pos);
+        }
+    }
+
+    fn dragging(&self) -> bool {
+        self.paws
+            .drag_origin
+            .is_some_and(|p| (self.pointer.pos - p).len() > 10.)
+    }
+
     fn press(&mut self, button: MouseButton) {
         use CatAction::*;
         let strike = match button {
@@ -350,9 +589,49 @@ impl CatWorld {
             }
             MouseButton::Middle => PawBoth,
         };
+        let defer =
+            self.sleep_timing().is_some() && matches!(self.action, Sleep | LieDown | WakeUp);
+        if defer {
+            self.wake_for_input();
+        }
+        let waking = self.behavior.as_ref().and_then(|b| b.reaction);
+        self.emit(match button {
+            MouseButton::Left => Event::ClickLeft,
+            MouseButton::Right => Event::ClickRight,
+            MouseButton::Middle => Event::ClickMiddle,
+        });
         self.reset_idle();
         self.motion.cancel_turn();
-        if self.action == Roll {
+        if defer {
+            // Resolve double-click timing at input time. Only the newest
+            // gesture is played after rising, from the start of its clip.
+            let clip = self
+                .behavior
+                .as_mut()
+                .and_then(|b| std::mem::replace(&mut b.reaction, waking));
+            self.after_wake = Some(AfterWake::Strike(strike, clip));
+            return;
+        }
+        self.begin_strike(strike);
+    }
+
+    fn begin_strike(&mut self, strike: CatAction) {
+        let scale = self.params.scale();
+        // A skin with a slow sprint may need to approach even from rest.
+        // Never shorten that trip by speeding up to meet the strike timer.
+        let miss = self.motion.miss(self.target(), scale);
+        let reachable =
+            self.motion.movement.run.min(self.params.max_speed) * strike.duration() * HIT;
+        if !self.action.is_striking()
+            && self.paws.queue.is_empty()
+            && (miss > reachable
+                || !self.motion.resting()
+                    && (self.target() - self.motion.pos).floor(scale).len()
+                        > crate::PAW_REACH + 30.)
+        {
+            self.motion.dash_to_target();
+        }
+        if self.action == CatAction::Roll {
             self.wheel = Wheel::default();
         }
         if self.action.is_striking() || self.motion.delay_strike(self.target(), self.params.scale())
@@ -390,7 +669,7 @@ impl CatWorld {
             self.progress = 0.10;
         } else if self.progress >= 1. {
             self.reset_idle();
-            if self.wheel.quiet > 0. {
+            if self.wheel.quiet > 0. && self.wheel.direction != 0. {
                 self.start_roll();
             } else {
                 self.start(self.motion.gait);
@@ -423,6 +702,27 @@ impl CatWorld {
         self.start(CatAction::Roll);
     }
 
+    fn finish_wake(&mut self) {
+        let pending = self.after_wake.take();
+        self.reset_idle();
+        self.start(CatAction::Idle);
+        match pending {
+            Some(AfterWake::Circle) => self.react_to_circle(),
+            Some(AfterWake::Scroll(amount)) => {
+                self.wheel.quiet = 0.;
+                self.scroll(amount);
+            }
+            Some(AfterWake::Strike(_, _)) if self.dragging() => self.start(CatAction::Stretch),
+            Some(AfterWake::Strike(strike, clip)) => {
+                if let Some(runtime) = &mut self.behavior {
+                    runtime.reaction = clip;
+                }
+                self.begin_strike(strike);
+            }
+            None => {}
+        }
+    }
+
     fn advance_action(&mut self, dt: f32, speed: f32) {
         use CatAction::*;
         self.anim_time += dt;
@@ -430,24 +730,43 @@ impl CatWorld {
             self.strike(dt);
             return;
         }
-        self.progress += dt / self.action.duration();
+        let timing = self.sleep_timing();
+        let duration = match (self.action, timing) {
+            (LieDown, Some(t)) => t.rest,
+            (WakeUp, Some(t)) => t.wake,
+            _ => self.action.duration(),
+        };
+        self.progress += dt / duration;
         match self.action {
             Idle | Walk | Run => {
                 self.progress = self.progress.fract();
-                if self.paws.queue.is_empty()
+                if self.paws.drag_origin.is_none()
+                    && self.paws.queue.is_empty()
+                    && !self.pursuit.active()
                     && self.motion.settled()
                     && self.shake.center.is_none()
+                    && self.motion.resting()
+                    && self.idle >= f64::from(self.params.sit_after_secs)
+                    && !self.behavior.as_ref().is_some_and(Runtime::blocks_rest)
                 {
-                    if self.idle > 0.5 {
-                        self.motion.face_viewer(self.target(), self.params.scale());
-                    }
-                    if self.motion.settled() && self.idle >= f64::from(self.params.sit_after_secs) {
-                        self.start(Sit);
-                    }
+                    self.start(Sit);
                 }
             }
-            Sit if self.idle >= f64::from(self.params.idle_sleep_secs) => self.start(LieDown),
+            Sit if self.behavior.as_ref().is_some_and(Runtime::blocks_rest) => {
+                // The sequence has its own clock. Once it ends, return to
+                // the first frame of Sit without selecting another rule.
+                self.anim_time = 0.;
+                self.progress = 0.;
+            }
+            Sit if self.anim_time >= 0.2 && self.idle >= f64::from(self.params.idle_sleep_secs) => {
+                self.start(LieDown)
+            }
             LieDown if self.progress >= 1. => self.start(Sleep),
+            WakeUp if timing.is_some() => {
+                if self.progress >= 1. {
+                    self.finish_wake();
+                }
+            }
             WakeUp => {
                 let drift = (self.pointer.pos - self.pointer.resting_at).len();
                 if speed > 260. && drift > 8. {
@@ -456,15 +775,15 @@ impl CatWorld {
                 if self.fast_wake {
                     self.progress += dt * (RISEN / 0.26 - 1. / WakeUp.duration());
                 }
-                if self.progress >= if self.fast_wake { RISEN } else { 1. } {
-                    self.reset_idle();
-                    self.start(Idle);
+                let stand_only = self.fast_wake || self.after_wake.is_some();
+                if self.progress >= if stand_only { RISEN } else { 1. } {
+                    self.finish_wake();
                 }
             }
             SpinFall | Purr360 => {
                 self.reset_idle();
                 if self.action == SpinFall {
-                    self.motion.spin_turn(self.progress, dt);
+                    self.motion.spin_turn(self.progress, dt, &self.params);
                 } else if (self.pointer.pos - self.purr_origin)
                     .floor(self.params.scale())
                     .len()
@@ -476,13 +795,18 @@ impl CatWorld {
                     self.far_time = 0.;
                 }
                 if self.progress >= 1. || self.far_time > 0.14 {
-                    if self.action == SpinFall
-                        && (self.target() - self.motion.pos)
-                            .floor(self.params.scale())
-                            .len()
-                            > crate::PAW_REACH + 30.
+                    if self.action == Purr360 {
+                        // The shake held the guide at the gesture's center.
+                        // Catch up along a fresh route instead of teleporting
+                        // to the latest sample when the gesture releases.
+                        self.pursuit.reset(self.purr_origin);
+                        self.pursuit.record(self.pointer.pos);
+                    } else if (self.target() - self.motion.pos)
+                        .floor(self.params.scale())
+                        .len()
+                        > crate::PAW_REACH + 30.
                     {
-                        self.motion.dash_to(self.target(), self.params.scale());
+                        self.motion.dash_to_target();
                     }
                     self.start(Idle);
                 }
@@ -521,9 +845,89 @@ impl CatWorld {
         }
     }
 
+    /// Choose a moving paw target independently of the gaze and click point.
+    fn steer(&mut self, dt: f32, velocity: Point, hold: f32) -> (Point, Point) {
+        use CatAction::*;
+        let scale = self.params.scale();
+        self.pursuit.update_mood(
+            dt,
+            matches!(self.action, Sleep | LieDown),
+            velocity.len() > 40. || self.action.is_striking(),
+        );
+        let pause = (self.params.sit_after_secs * 0.32).min(0.32) as f64;
+        let arriving = self.pursuit.active()
+            && self.pursuit.near_end(scale)
+            && self.motion.gait != Run
+            && self.motion.velocity.len() < 72. * scale.sqrt()
+            && self
+                .pointer
+                .last_move
+                .is_some_and(|time| self.clock - time > pause);
+        if matches!(self.action, Idle | Walk | Run)
+            && !self.motion.resting()
+            && self.paws.drag_origin.is_none()
+            && self.paws.queue.is_empty()
+            && self.shake.center.is_none()
+            && hold == 0.
+            && (self.target() - self.motion.pos).len() < 100. * scale
+            && (arriving || (!self.pursuit.active() && self.idle > pause && self.motion.settled()))
+        {
+            self.motion
+                .step_aside(self.pointer.pos, scale, self.params.max_speed);
+            self.emit(Event::Retreat);
+        }
+        let (guide, speed) = if self.motion.resting()
+            || self.action.is_striking()
+            || !self.paws.queue.is_empty()
+            || matches!(self.action, Stretch | Purr360 | SpinFall)
+            || hold > 0.
+        {
+            self.pursuit.reset(self.pointer.pos);
+            if self.action == Purr360 {
+                (self.purr_origin, Point::default())
+            } else {
+                (
+                    self.motion.steady_target(self.pointer.pos),
+                    velocity * (1. - hold),
+                )
+            }
+        } else if self.motion.frozen {
+            // A slow wake-up holds the feet in place. Keep the trail for
+            // the first step after the stretch instead of running it unseen.
+            (self.pursuit.position(), Point::default())
+        } else {
+            let personality = self
+                .behavior
+                .as_ref()
+                .map(Runtime::personality)
+                .unwrap_or_default();
+            let guide = self.pursuit.advance(
+                dt,
+                &self.params,
+                self.motion.movement,
+                velocity.len(),
+                personality,
+            );
+            if self.pursuit.active() {
+                self.idle = 0.;
+            }
+            guide
+        };
+        (self.target() + (guide - self.pointer.pos), speed)
+    }
+
     fn tick(&mut self, dt: f32) {
         use CatAction::*;
         self.clock += f64::from(dt);
+        if let Some(preview) = &mut self.preview {
+            preview.elapsed += dt;
+            if preview.elapsed >= preview.seconds {
+                self.preview = None;
+            }
+        }
+        if let Some(runtime) = &mut self.behavior {
+            runtime.advance(dt);
+        }
         self.idle += f64::from(dt);
         self.hop = (self.hop - dt).max(0.);
         for ripple in &mut self.paws.ripples {
@@ -543,8 +947,6 @@ impl CatWorld {
         }
         let velocity = self.pointer.velocity(self.clock);
         let scale = self.params.scale();
-        self.motion.frozen = matches!(self.action, Sit | LieDown | Sleep | SpinFall)
-            || (self.action == WakeUp && !self.fast_wake);
         let center = self.shake.center.filter(|center| {
             !matches!(self.action, Stretch | SpinFall | Purr360)
                 && !self.action.is_striking()
@@ -552,19 +954,31 @@ impl CatWorld {
                     <= 1.25 * self.shake.amplitude / scale + 40.
         });
         let hold = self.motion.steady(center, dt);
-        let (target, speed) = if self.action == Purr360 {
-            (
-                self.target() + (self.purr_origin - self.pointer.pos),
-                Point::default(),
-            )
+        if hold > 0. || !matches!(self.action, Idle | WakeUp) {
+            self.watch_until = None;
+        }
+        let watching = self.watch_until.is_some_and(|until| self.clock <= until);
+        let puzzled = self.behavior.as_ref().is_some_and(Runtime::playing_circle);
+        if watching || puzzled {
+            self.idle = 0.;
+        } else if self.idle > 0.2 || self.pursuit.active() {
+            self.watch_until = None;
+        }
+        self.motion.frozen = watching
+            || puzzled
+            || matches!(self.action, Sit | LieDown | Sleep | SpinFall)
+            || (self.action == WakeUp && !self.fast_wake);
+        let (target, speed) = self.steer(dt, velocity, hold);
+        let focus = if puzzled {
+            self.motion.pos
         } else {
-            (
-                self.target() + (self.motion.steady_target(self.pointer.pos) - self.pointer.pos),
-                velocity * (1. - hold),
-            )
+            self.target()
         };
+        // During a slow start the wake animation can play, but the eyes
+        // should already use the idle tracking pose rather than sleeping.
+        let pose = if watching { Idle } else { self.action };
         self.motion
-            .update(dt, &self.params, target, speed, self.action);
+            .update(dt, &self.params, target, speed, focus, pose);
         if !self.action.is_striking()
             && !self.motion.delay_strike(self.target(), scale)
             && let Some(strike) = self.paws.queue.pop_front()
@@ -575,6 +989,17 @@ impl CatWorld {
         if matches!(self.action, Idle | Walk | Run) && self.motion.gait != self.action {
             self.start(self.motion.gait);
         }
+        if self.paws.drag_origin.is_none()
+            && self.paws.queue.is_empty()
+            && self.motion.retreat_pose().1.is_none()
+            && matches!(self.action, Idle | Walk | Run | Sit | LieDown | Sleep)
+            && self
+                .behavior
+                .as_mut()
+                .is_some_and(|b| b.hover_due(self.idle))
+        {
+            self.emit(Event::Hover);
+        }
         let threshold = if matches!(self.action, SpinFall | Purr360) {
             16.
         } else {
@@ -583,7 +1008,9 @@ impl CatWorld {
         let visible = match self.dot_mode {
             DotMode::Off => false,
             DotMode::Always => true,
-            DotMode::Smart => self.motion.miss(self.target(), scale) > threshold,
+            DotMode::Smart => {
+                !self.motion.resting() && self.motion.miss(self.target(), scale) > threshold
+            }
         };
         self.dot_alpha += (u8::from(visible) as f32 - self.dot_alpha)
             * ease(dt, if visible { 0.10 } else { 0.06 });
@@ -594,6 +1021,11 @@ impl CatWorld {
 
     pub fn snapshot(&self) -> RenderState {
         let m = &self.motion;
+        let (retreat_probe, retreat_progress) = if self.action == CatAction::Walk {
+            m.retreat_pose()
+        } else {
+            (0., None)
+        };
         RenderState {
             cursor_pos: self.pointer.pos.tuple(),
             has_cursor: self.pointer.last_move.is_some(),
@@ -608,14 +1040,20 @@ impl CatWorld {
             head_yaw: m.head_yaw,
             eye_open: 1.,
             gait_phase: m.phase,
+            retreat_probe,
+            retreat_progress,
             gait: m.gait,
+            movement_mode: m.mode,
             stride_scale: m.stride.max(1.),
             lift: m.lift + 11. * (self.hop / 0.3 * PI).sin(),
             paw_offset: self.paw_offset().tuple(),
             roll_angle: self.wheel.turns * TAU,
             roll_direction: self.wheel.direction,
             action: self.action,
+            reaction: self.behavior.as_ref().and_then(|b| b.reaction),
+            preview: self.preview,
             anim_time: self.anim_time,
+            wake_from_lie_down: self.wake_from_lie_down,
             action_progress: self.progress,
             total_time: self.clock as f32,
             dot_alpha: self.dot_alpha,

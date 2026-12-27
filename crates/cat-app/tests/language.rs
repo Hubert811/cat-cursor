@@ -52,8 +52,15 @@ fn help_uses_the_config_language_in_either_argument_order() {
                 .unwrap();
             assert!(output.status.success());
             let help = String::from_utf8(output.stdout).unwrap();
-            assert!(help.starts_with("cat-cursor"), "{help}");
+            assert!(help.starts_with("Custom Cursor (CC)"), "{help}");
+            assert!(help.contains("cat-cursor [--config"), "{help}");
             assert!(help.contains(usage), "{help}");
+            let default_skin = match tag {
+                "ja-JP" => "メインクーン（シャオイエ）",
+                "en" => "Maine Coon (Shaoye)",
+                _ => "缅因猫（少爷）",
+            };
+            assert!(help.contains(default_skin), "{help}");
             assert!(
                 help.contains("--config")
                     && help.contains("zh-CN")

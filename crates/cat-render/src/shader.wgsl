@@ -1,7 +1,9 @@
 struct ScreenUniform {
     viewport_logical: vec2<f32>,
     premultiplied: u32,
-    _pad: u32,
+    scale_factor: f32,
+    origin_logical: vec2<f32>,
+    _pad: vec2<f32>,
 }
 
 struct SpriteUniform {
@@ -9,7 +11,7 @@ struct SpriteUniform {
     size_logical: vec2<f32>,
     uv_rect: vec4<f32>, // (u0, v0, u1, v1)
     flip_x: u32,
-    _pad0: u32,
+    opacity: f32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -20,8 +22,7 @@ struct DotUniform {
     stroke_width: f32,
     fill_rgba: vec4<f32>,
     stroke_rgba: vec4<f32>,
-    scale_factor: f32,
-    premultiplied: u32,
+    _pad: vec2<u32>,
     // mode: 0 = 高对比度白芯黑边, 1 = cat-cursor-xi 柔和三层同心定位环, 2 = 点击扩散涟漪
     style_mode: u32,
     alpha: f32,
@@ -31,7 +32,7 @@ struct DotUniform {
 var<uniform> screen: ScreenUniform;
 
 @group(1) @binding(0)
-var<uniform> sprite: SpriteUniform;
+var<uniform> sprites: array<SpriteUniform, 36>;
 @group(1) @binding(1)
 var sprite_tex: texture_2d<f32>;
 @group(1) @binding(2)
@@ -43,9 +44,11 @@ var<uniform> dot: DotUniform;
 struct SpriteVsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) opacity: f32,
 }
 
-fn logical_to_ndc(pos: vec2<f32>) -> vec2<f32> {
+fn logical_to_ndc(world: vec2<f32>) -> vec2<f32> {
+    let pos = world - screen.origin_logical;
     let vp = max(screen.viewport_logical, vec2<f32>(1.0, 1.0));
     let nx = (pos.x / vp.x) * 2.0 - 1.0;
     let ny = 1.0 - (pos.y / vp.y) * 2.0;
@@ -53,7 +56,8 @@ fn logical_to_ndc(pos: vec2<f32>) -> vec2<f32> {
 }
 
 @vertex
-fn vs_sprite(@builtin(vertex_index) vid: u32) -> SpriteVsOut {
+fn vs_sprite(@builtin(vertex_index) vid: u32, @builtin(instance_index) id: u32) -> SpriteVsOut {
+    let sprite = sprites[id];
     var corners = array<vec2<f32>, 4>(
         vec2<f32>(-0.5, -0.5),
         vec2<f32>( 0.5, -0.5),
@@ -79,19 +83,21 @@ fn vs_sprite(@builtin(vertex_index) vid: u32) -> SpriteVsOut {
     var out: SpriteVsOut;
     out.clip_pos = vec4<f32>(logical_to_ndc(pos_logical), 0.0, 1.0);
     out.uv = uv;
+    out.opacity = sprite.opacity;
     return out;
 }
 
 @fragment
 fn fs_sprite(in: SpriteVsOut) -> @location(0) vec4<f32> {
     let texel = textureSample(sprite_tex, sprite_sampler, in.uv);
-    if texel.a <= 0.001 {
+    let alpha = texel.a * in.opacity;
+    if alpha <= 0.001 {
         discard;
     }
     if screen.premultiplied != 0u {
-        return vec4<f32>(texel.rgb * texel.a, texel.a);
+        return vec4<f32>(texel.rgb * alpha, alpha);
     }
-    return texel;
+    return vec4<f32>(texel.rgb, alpha);
 }
 
 struct DotVsOut {
@@ -120,7 +126,7 @@ fn vs_dot(@builtin(vertex_index) vid: u32) -> DotVsOut {
 @fragment
 fn fs_dot(in: DotVsOut) -> @location(0) vec4<f32> {
     let dist = length(in.local_logical);
-    let aa = max(0.75 / max(dot.scale_factor, 1.0), fwidth(dist));
+    let aa = max(0.75 / max(screen.scale_factor, 1.0), fwidth(dist));
 
     // 模式 1：cat-cursor-xi 柔和三层同心定位球（落后时淡入，不刺眼）
     if dot.style_mode == 1u {
@@ -135,7 +141,7 @@ fn fs_dot(in: DotVsOut) -> @location(0) vec4<f32> {
             discard;
         }
         let col = vec3<f32>(0.24, 0.24, 0.23);
-        if dot.premultiplied != 0u {
+        if screen.premultiplied != 0u {
             return vec4<f32>(col * a, a);
         }
         return vec4<f32>(col, a);
@@ -156,7 +162,7 @@ fn fs_dot(in: DotVsOut) -> @location(0) vec4<f32> {
             discard;
         }
         let col = (dot.fill_rgba.rgb * fill + dot.stroke_rgba.rgb * ring) / (fill + ring);
-        if dot.premultiplied != 0u {
+        if screen.premultiplied != 0u {
             return vec4<f32>(col * a, a);
         }
         return vec4<f32>(col, a);
@@ -177,7 +183,7 @@ fn fs_dot(in: DotVsOut) -> @location(0) vec4<f32> {
     }
 
     let premul_rgb = dot.fill_rgba.rgb * fill_a + dot.stroke_rgba.rgb * stroke_a;
-    if dot.premultiplied != 0u {
+    if screen.premultiplied != 0u {
         return vec4<f32>(premul_rgb, total_a);
     }
     return vec4<f32>(premul_rgb / total_a, total_a);

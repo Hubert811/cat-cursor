@@ -15,7 +15,7 @@
 .nt .nt-bar{display:flex;align-items:center;justify-content:space-between;min-height:98px}
 .nt .nt-word{font:800 24px/1 var(--font);letter-spacing:-.055em;gap:9px}
 .nt .nt-word:hover{color:var(--ink)}
-.nt-word img{height:auto;display:block}
+.nt-word img{height:auto;display:block;image-rendering:pixelated}
 .nt-bar nav{display:flex;gap:34px;align-items:center;font-size:15px;font-weight:550}
 .nt-bar nav a{position:relative}
 .nt-bar [aria-current]::after{content:'';position:absolute;height:3px;width:14px;border-radius:3px;bottom:-8px;left:calc(50% - 7px);background:var(--accent)}
@@ -33,18 +33,17 @@
 .nt-spacer{flex:1}
 .nt-stage{cursor:none;width:100%;border:none;border-radius:13px;position:relative;overflow:hidden;min-height:172px;display:block;padding:0;touch-action:pan-y;background-color:#f5f1e8;background-image:radial-gradient(#d3c9b8 1px,transparent 1.3px);background-size:15px 15px;color:#725b41;font:500 12px var(--font)}
 .nt-sprite,.nt-mouse{position:absolute;top:0;left:0;pointer-events:none}
-.nt-sprite{width:98px;transform:translate(65%,40%);transition:transform .34s cubic-bezier(.2,.79,.36,1.11)}
+.nt-sprite{width:152px;height:152px;transform:translate(40%,35%);background:center/contain no-repeat url("./galleon-idle.png")}
 .nt-mouse{transform:translate(210px,67px)}
-.nt-sprite svg{display:block;width:100%;overflow:visible}
-.nt-sprite .tail{transform-origin:9px 17px;animation:sway 2.4s ease-in-out infinite}
+.nt-stage.walking .nt-sprite,.nt-stage.catch .nt-sprite{background-position:0 0;background-size:1600% 100%;animation:frames .9s steps(16) infinite}
+.nt-stage.walking .nt-sprite{background-image:url("./galleon-walk.png")}
+.nt-stage.catch .nt-sprite{background-image:url("./galleon-wave.png");animation:wave 2.15s steps(15) both}
+@keyframes wave{to{background-position:100% 0}}
+@keyframes frames{to{background-position:106.666667% 0}}
 .nt-hint{position:absolute;bottom:13px;left:0;right:0;transition:opacity .28s}
 .nt-stage:hover .nt-hint,.nt-stage.catch .nt-hint{opacity:0}
-.nt-stage.catch .paw{transform:rotate(-43deg);transform-origin:20px 17px}
-.nt-stage.catch .nt-sprite svg{animation:nt-jump .58s ease-in-out}
 .nt-stage.catch .nt-mouse::after{content:"♥";position:absolute;top:-24px;left:9px;color:#e56243;font-size:22px;animation:nt-love .65s}
-@keyframes nt-jump{50%{transform:translate(13px,-10px) rotate(-7deg)}}
 @keyframes nt-love{from{transform:translateY(12px);opacity:.35}to{transform:translateY(-8px);opacity:1}}
-@keyframes sway{50%{transform:rotate(-17deg)}}
 .nt-links{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
 .nt-links a{padding:24px;display:flex;flex-direction:column;align-items:flex-start;border:1px solid var(--line);background:#fff;border-radius:18px;gap:10px}
 .nt-links a:hover{border-color:var(--accent)}
@@ -53,7 +52,7 @@
 .nt-back{margin:18px 0 28px}
 .nt-project{display:grid;grid-template-columns:47% 53%;border:1px solid var(--line);border-radius:24px;padding:17px;background:#fff}
 .nt-copy{padding:40px 10%}
-.nt-copy h1{font-size:clamp(42px,5vw,65px);letter-spacing:-.055em;line-height:1.2}
+.nt-copy h1{font-size:clamp(36px,4.5vw,60px);letter-spacing:-.055em;line-height:1.2}
 .nt-copy .nt-row{color:var(--sub);margin-bottom:9px}
 .nt-copy p{color:var(--sub);font-size:17px;line-height:1.85;margin:17px 0 25px}
 .nt-project .nt-stage{min-height:255px;border-radius:15px}
@@ -77,7 +76,6 @@
   .nt-wrap{width:91%}
   .nt .nt-bar{min-height:69px}
   .nt .nt-word{font-size:18px;gap:6px}
-  .nt-word img{width:33px}
   .nt-bar nav a:first-child{display:none}
   .nt .nt-pill{padding:5px 11px;gap:6px;font-size:14px}
   .nt-back{margin:12px 0 20px;font-size:14px}

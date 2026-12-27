@@ -1,6 +1,10 @@
 mod config;
+mod desktop;
 mod platform;
+mod skins;
 mod tray;
+mod update;
+mod workshop;
 
 use std::path::PathBuf;
 
@@ -22,6 +26,28 @@ fn main() {
                 }
             }
             Some("-h" | "--help") => help = true,
+            Some("--check-update") => {
+                match update::check(false) {
+                    Ok(Some(v)) => println!("CC {v} available"),
+                    Ok(None) => println!("CC {} is current", env!("CARGO_PKG_VERSION")),
+                    Err(e) => {
+                        eprintln!("CC: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            Some(
+                cmd @ ("--login" | "--logout" | "--list-skins" | "--install-skin"
+                | "--validate-skin" | "--share-skin" | "--publish-skin" | "--workshop"
+                | "--get-skin" | "--update-skins"),
+            ) => {
+                if let Err(err) = skins::cli(cmd, &args.collect::<Vec<_>>()) {
+                    eprintln!("CC: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             _ => {}
         }
     }
@@ -40,9 +66,9 @@ fn main() {
 
     if let Err(err) = platform::run(config, resolved_path) {
         tracing::error!(%err, "{}", tr!(
-            "cat-cursor 运行终止",
-            "cat-cursor が異常終了しました",
-            "cat-cursor stopped unexpectedly",
+            "Custom Cursor 运行终止",
+            "Custom Cursor が異常終了しました",
+            "Custom Cursor stopped unexpectedly",
         ));
         std::process::exit(1);
     }
@@ -51,9 +77,9 @@ fn main() {
 fn print_help() {
     let locale = current_locale();
     let description = locale.text(
-        "跟随光标的桌面猫咪",
-        "カーソルを追いかけるデスクトップの猫",
-        "A desktop cat that follows your pointer",
+        "追逐光标的桌面伙伴",
+        "カーソルを追いかけるデスクトップの相棒",
+        "A desktop companion that follows your pointer",
     );
     let usage = locale.text("用法", "使い方", "Usage");
     let settings = locale.text(
@@ -68,9 +94,19 @@ fn print_help() {
     );
     let help = locale.text("显示帮助", "ヘルプを表示", "Show help");
     println!(
-        "cat-cursor — {description}\n\n{usage}\n  cat-cursor [--config <config.toml>] [--help]"
+        "Custom Cursor (CC) — {description}\n\n{usage}\n  cat-cursor [--config <config.toml>] [--help]"
     );
     println!("\n  -c, --config <config.toml>  {config}\n  -h, --help                  {help}");
+    println!("  --list-skins | --validate-skin <folder|id> | --install-skin <folder|file.ccskin>");
+    println!("  --share-skin <folder|id> | --publish-skin <folder|id>");
+    println!(
+        "  --login | --logout | --workshop | --get-skin <id> | --update-skins | --check-update"
+    );
+    let default_skin = locale.text("默认皮肤", "初期スキン", "Default skin");
+    println!(
+        "\n{default_skin} · {}",
+        cat_core::CatCoat::default().localized_name(locale)
+    );
     println!("\n{settings}");
     for language in Language::ALL {
         println!("  {:6} {}", language.code(), language.label(locale));

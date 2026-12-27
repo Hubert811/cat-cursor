@@ -332,6 +332,93 @@ fn gait(t: f32, run: bool, stride_scale: f32) -> Pose {
     p
 }
 
+// Three quarters of a cycle are spent on the floor. Touch down half a
+// support phase behind the hip, then let the body back up over the paw.
+const HIND_REACH: f32 = 0.375;
+
+fn probe(t: f32, stride: f32) -> Pose {
+    let mut p = idle(0.);
+    let lean = ramp(t, 0., 0.45) * (1. - 0.4 * ramp(t, 0.74, 1.));
+    let lift = window(t, 0.12, 0.96, 0.36);
+    let reach = ramp(t, 0.22, 0.85);
+    // Unload the left hock onto the right and forelegs. Move the toes
+    // backwards only once they are clear of the floor.
+    p.pelvis.x -= 2.4 * lean;
+    p.pelvis.y += 1.2 * lift;
+    p.pelvis.roll -= 4. * DEG * lean;
+    p.chest.z += 2.4 * lean;
+    p.chest.y -= 1.6 * lean;
+    p.head.z += 2.8 * lean;
+    p.head.y -= 2.5 * lean;
+    p.head.roll += 4. * DEG * reach;
+    p.ears[0].pitch += 16. * DEG * lift;
+    p.tail.lift += 9. * DEG * reach;
+    p.tail.side -= 13. * DEG * lean;
+    p.legs[2].x += 1.6 * lift;
+    p.legs[2].z -= stride * HIND_REACH * reach;
+    p.legs[2].y = 8. * lift;
+    p.legs[2].curl = 0.7 * lift * (1. - reach);
+    p
+}
+
+fn backstep(s: &RenderState, progress: f32) -> Pose {
+    let stride = 32. * s.stride_scale;
+    if progress <= 0. {
+        return probe(s.retreat_probe, stride);
+    }
+    // The controller counts whole strides backwards without wrapping.
+    let t = -s.gait_phase / TAU;
+    let end = (t / progress).round().max(1.);
+    let hind = cos(t - HIND_REACH);
+    let fore = cos(t - 0.125);
+    let bob = cos(2. * t - 0.25);
+    let mut p = Pose {
+        pelvis: body(1.9 * hind, 26.7 + bob, -16., 5. * hind),
+        chest: body(1.1 * fore, 28.6 - bob, 15., 4. * fore),
+        head: head(0.7 * fore, 51. + 0.6 * bob, 25., 0., 3., -2. * fore),
+        ears: [ear(9. + 3. * bob, 3.); 2],
+        tail: tail(56. + 3. * bob, 46., -11. * hind, -25. * sin(t - 0.18)),
+        ..Default::default()
+    };
+    p = p.lerp(probe(1., stride), s.retreat_probe);
+    p = p.lerp(idle(0.), ramp(t, end - 0.5, end));
+
+    // Express each landing in fixed floor coordinates (in strides).
+    // Only a swinging paw changes its anchor, including the first and last
+    // half steps. The other feet remain planted through the body blends.
+    for (i, leg) in p.legs.iter_mut().enumerate() {
+        let offset = [0.5, 0., 0.75, 0.25][i];
+        let lift = (t - offset).floor() + offset;
+        let anchor = |start: f32| {
+            if start < 0. {
+                if i == 2 { HIND_REACH } else { 0. }
+            } else if start >= end - 0.75 {
+                end
+            } else {
+                start + 0.25 + HIND_REACH
+            }
+        };
+        // Collect the leading forepaw with the opposite hind leg.
+        let (start, from, to) = if i == 1 && t >= end - 0.25 {
+            (end - 0.25, end - HIND_REACH, end)
+        } else {
+            (lift, anchor(lift - 1.), anchor(lift))
+        };
+        let u = (4. * (t - start)).clamp(0., 1.);
+        let arc = sin(0.5 * u).max(0.).powf(1.4);
+        let travel = to - from;
+        let z = if i < 2 { 17. } else { -17. };
+        let width = 10. + 1.2 * arc;
+        *leg = paw(
+            if i % 2 == 0 { width } else { -width },
+            (4. + 4. * travel.min(1.)) * arc,
+            z + stride * (t - from - travel * ramp(u, 0., 1.)),
+            0.62 * arc * (1. - u),
+        );
+    }
+    p
+}
+
 fn seated() -> Pose {
     Pose {
         pelvis: body(0.0, 14.0, -6.0, 0.0),
@@ -1119,6 +1206,7 @@ pub(crate) fn sample(s: &RenderState) -> Pose {
     let t = s.action_progress.clamp(0.0, 1.0);
     match s.action {
         Idle => idle(t),
+        Walk if let Some(progress) = s.retreat_progress => backstep(s, progress),
         Walk | Run => gait(s.gait_phase / TAU, s.action == Run, s.stride_scale),
         Sit | Loading => sit(t, s.action == Loading),
         LieDown => lie_down(t),
@@ -1140,6 +1228,70 @@ pub(crate) fn sample(s: &RenderState) -> Pose {
 mod tests {
     use super::*;
     use cat_core::{CatWorld, PhysicsParams};
+
+    fn backing_state() -> RenderState {
+        let mut s = CatWorld::new(PhysicsParams::default()).snapshot();
+        s.action = CatAction::Walk;
+        s.gait = CatAction::Walk;
+        s.retreat_progress = Some(0.);
+        s.stride_scale = 1.1;
+        s
+    }
+
+    #[test]
+    fn probe_shifts_weight_forward_then_plants_one_hind_paw_before_moving() {
+        let mut s = backing_state();
+        let rest = idle(0.);
+        s.retreat_probe = 0.5;
+        let mid = sample(&s);
+        assert!(mid.chest.z > rest.chest.z && mid.pelvis.x < 0.);
+        assert!(mid.legs[2].y > 6. && mid.legs[2].z < -20.);
+        s.retreat_probe = 1.;
+        let planted = sample(&s);
+        assert!(planted.legs[2].z < -28. && planted.legs[2].y == 0.);
+        for i in [0, 1, 3] {
+            for leg in [mid.legs[i], planted.legs[i]] {
+                assert_eq!((leg.x, leg.y, leg.z), (rest.legs[i].x, 0., rest.legs[i].z));
+            }
+        }
+        s.retreat_progress = Some(0.00001);
+        s.gait_phase = -TAU * 3. * 0.00001;
+        let start = sample(&s);
+        assert!((start.legs[2].z - planted.legs[2].z).abs() < 0.01);
+        assert_eq!(start.legs[2].y, 0.);
+    }
+
+    #[test]
+    fn backing_supports_each_pair_and_finishes_without_a_sliding_last_step() {
+        let mut s = backing_state();
+        let rest = idle(0.);
+        for cycles in [1., 3., 5.] {
+            let mut previous = None::<Pose>;
+            for k in 0..=(100. * cycles) as i32 {
+                let t = k as f32 / 100.;
+                s.gait_phase = -t * TAU;
+                s.retreat_progress = Some(t / cycles);
+                s.retreat_probe = (1. - t * 5.).max(0.);
+                let p = sample(&s);
+                for pair in p.legs.as_chunks::<2>().0 {
+                    assert!(pair[0].y < 0.001 || pair[1].y < 0.001);
+                }
+                if let Some(last) = previous {
+                    for (a, b) in last.legs.into_iter().zip(p.legs) {
+                        if a.y < 0.001 && b.y < 0.001 {
+                            assert!((b.z - a.z - 0.32 * s.stride_scale).abs() < 0.001);
+                        }
+                    }
+                }
+                previous = Some(p);
+            }
+            let end = previous.unwrap();
+            for (a, b) in end.legs.into_iter().zip(rest.legs) {
+                assert!(a.y.abs() + (a.z - b.z).abs() < 0.001);
+            }
+            assert!((end.head.y - rest.head.y).abs() < 0.001);
+        }
+    }
 
     #[test]
     fn gait_keeps_ground_contact_at_a_walk_and_has_two_flights_at_a_run() {
