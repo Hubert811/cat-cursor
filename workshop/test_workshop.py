@@ -407,12 +407,16 @@ class WorkshopTest(unittest.TestCase):
                 "POST", "/v1/device/token", json.dumps({"device_code": device_code})
             )
 
-        self.assertIn(
-            b"/workshop/auth/login", self.request(path="/device?code=" + code)[1]
-        )
+        status, body, headers = self.wire("GET", "/workshop/device?code=" + code)
+        self.assertEqual(status, 200)
+        self.assertIn(b"/workshop/auth/login", body)
+        self.assertEqual(headers.get_all("Referrer-Policy"), ["strict-origin"])
         self.assertEqual(poll()[0], 202)
         self.assertEqual(json.loads(poll()[1]), {"pending": True})
         self.assertEqual(self.form("/device", code=code, action="allow", csrf=""), 403)
+        self.assertEqual(
+            self.form("/device", code=code, action="allow", origin="null"), 403
+        )
         self.assertEqual(
             self.form(
                 "/device", code=code, action="allow", origin="https://example.test"

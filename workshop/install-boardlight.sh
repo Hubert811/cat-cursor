@@ -36,8 +36,16 @@ install -m600 cat-cursor-workshop.service cat-cursor-site.service "$units/"
 systemctl --user daemon-reload
 systemctl --user enable cat-cursor-workshop.service cat-cursor-site.service
 systemctl --user restart cat-cursor-workshop.service cat-cursor-site.service
-for path in / /workshop/health /workshop/v1/skins; do
-    curl -fsS --retry 5 --retry-connrefused --retry-delay 1 --noproxy '*' \
+for path in / /workshop/health /workshop/v1/skins /workshop/device; do
+    headers=$(curl -fsS --retry 5 --retry-connrefused --retry-delay 1 --noproxy '*' \
         -H 'Host: cc.neko-tail.wang' -H 'X-Forwarded-Proto: https' \
-        "http://127.0.0.1:9463$path" -o /dev/null
+        "http://127.0.0.1:9463$path" -D - -o /dev/null)
+    # Check the final proxy response, not just the upstream application.
+    expected=strict-origin
+    if [ "$path" = / ]; then expected=no-referrer; fi
+    policy=$(printf '%s\n' "$headers" | tr -d '\r' | awk 'tolower($1) == "referrer-policy:" {print $2}')
+    if [ "$policy" != "$expected" ]; then
+        echo "Expected one Referrer-Policy header ($expected) for $path" >&2
+        exit 1
+    fi
 done
