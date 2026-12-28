@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "cat-app"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64",
  "block2 0.6.2",
@@ -427,6 +427,7 @@ dependencies = [
  "evdev",
  "flate2",
  "image",
+ "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-graphics",
@@ -454,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "cat-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -464,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "cat-render"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "cat-core",

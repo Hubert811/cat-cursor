@@ -14,13 +14,16 @@ The [website](https://cc.neko-tail.wang/en.html) shows [Galleon, the cel-shaded 
 
 ## Download and run
 
-Choose the archive for your system on [Git](https://git.neko-tail.wang/aria/cat-cursor/releases) or [GitHub Releases](https://github.com/enorsona/cat-cursor/releases). Extract it where you want to keep CC, then run the program from that folder.
+Visit [Git](https://git.neko-tail.wang/aria/cat-cursor/releases) or [GitHub Releases](https://github.com/enorsona/cat-cursor/releases). Choose the package for your system. Extract ZIP and tar.gz archives before launching CC.
 
-| System | Archive suffix | How to start |
+| System | Package suffix | How to start |
 | --- | --- | --- |
+| macOS on Apple silicon | `macos-arm64.dmg` | Open the disk image, drag **Custom Cursor** to Applications, then double-click the app |
 | macOS on Apple silicon | `macos-arm64.tar.gz` | Run `./cat-cursor` in Terminal |
 | Windows x64 | `windows-x86_64.zip` | Double-click `cat-cursor.exe` |
 | Linux x86_64 with Hyprland | `linux-x86_64.tar.gz` | Run `./cat-cursor` in a Hyprland session |
+
+Look for the pixel cat in the menu bar. When switching from the standalone binary, quit it first. If you used startup at login, toggle it off and back on in the app to refresh the path. Both versions share your user settings and skins. App updates verify the signature and replace the entire bundle. You can also run `"/Applications/Custom Cursor.app/Contents/MacOS/cat-cursor"` in Terminal.
 
 This guide covers the current source tree. Check the release notes for features in a particular build. The executable and configuration directory keep the name `cat-cursor`. Commands below assume it’s on your `PATH`. From the extracted folder, use `./cat-cursor` or `.\cat-cursor.exe` in PowerShell.
 
@@ -39,7 +42,7 @@ Open CC from the menu bar or system tray. If you already have a skin selected, C
 | Scroll vertically or horizontally | Rolls in the direction of the scroll, unless you hold Ctrl |
 | Shake the pointer | Short strokes make him spin with hearts. Wider, faster strokes send him tumbling. |
 
-His pace changes with his mood and the distance to the pointer. Each skin sets a speed limit that also applies during a chase or drag. Stop moving and Shaoye tests the ground with one hind paw before slowly backing up to leave room for tooltips. Wait a little longer and he curls up for a nap. On macOS, he can walk across adjacent displays.
+His pace changes with his mood and the distance to the pointer. Each skin sets a speed limit that also applies during a chase or drag. Stop moving and Shaoye tests the ground with one hind paw before slowly backing up to leave room for tooltips. Wait a little longer and he curls up for a nap. On Windows and macOS, he keeps his stride across adjacent displays, including those to the left of or above the primary display.
 
 On Hyprland, clicks and scrolling require read access to the relevant evdev devices. If Shaoye follows the pointer but ignores clicks, check the permissions on your pointing device.
 
@@ -73,6 +76,10 @@ cat-cursor --share-skin examples/orbit
 
 **Settings → Language** changes the interface immediately. Startup at login, automatic CC updates and automatic Workshop skin updates are separate options, all off by default. When enabled, update checks run at startup and every 24 hours. Restart CC to apply an app update.
 
+In `[display]`, `fps_limit`, `idle_fps` and `sleep_fps` default to 60, 30 and 15. Previews, interactions and backsteps use the active rate. A fully hidden overlay runs at 10 fps. Set `dynamic_fps = false` for a fixed rate. Built-in cats use GPU acceleration where available. Set the environment variable `CAT_CURSOR_FORCE_CPU=1` to troubleshoot rendering.
+
+In `[cat.follow]`, `speed` can lower a skin’s speed limit. Set it to 0 to use the skin’s own limit. Set `track_path = false` to aim straight at the current pointer position. Adjust `fatigue` for stamina, `keep_distance` for the desired gap in logical pixels and `give_way_scale` for the distance stepped aside. If you jump the pointer onto a character, it moves clear at its own pace.
+
 CC uses the file specified by `--config` first, then checks for `config.toml` in the working directory, then looks in the user configuration directory. The user file is `~/.config/cat-cursor/config.toml` on macOS and Linux or `%APPDATA%\cat-cursor\config.toml` on Windows.
 
 This example shows Shaoye at 85% size and follows your system language. To size installed skins individually, set each skin’s ID under `[skin_scales]`. After editing the file, choose **Settings → Reload Settings and Skins**. See the [sample configuration](config.example.toml) for more options.
@@ -98,6 +105,8 @@ cargo build --release --locked
 ./target/release/cat-cursor
 ```
 
+On Apple silicon, [scripts/macos/package.sh](scripts/macos/package.sh) creates a DMG in `dist/`. See [signing and update tests](scripts/macos/README.md).
+
 [cat-core](crates/cat-core) handles pursuit and behavior, [cat-render](crates/cat-render) draws the character, and [cat-app](crates/cat-app) connects to the OS and Workshop. See the [Workshop guide](workshop/README.md) for server deployment and tests.
 
 ## License and credits
@@ -105,3 +114,5 @@ cargo build --release --locked
 [MIT](LICENSE)
 
 Thanks to **bitan_paul** for the creative inspiration behind CC. Watch the [original Cat Cursor demo](https://cat-cursor-xi.vercel.app/).
+
+Thanks to **exlinoex** for investigating [Windows transparency](https://github.com/enorsona/cat-cursor/pull/3) and **saddit** for sharing [GPU experiments](https://github.com/enorsona/cat-cursor/pull/5) and a [macOS app bundle](https://github.com/enorsona/cat-cursor/issues/6).

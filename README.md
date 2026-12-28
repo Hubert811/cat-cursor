@@ -14,13 +14,16 @@ CC 在桌面上方绘制角色，保留系统光标。点击、拖动和滚动�
 
 ## 安装和启动
 
-从 [Git 发布页](https://git.neko-tail.wang/aria/cat-cursor/releases) 或 [GitHub Releases](https://github.com/enorsona/cat-cursor/releases) 下载对应平台的压缩包。解压到想长期使用的文件夹，在该目录运行程序。
+从 [Git 发布页](https://git.neko-tail.wang/aria/cat-cursor/releases) 或 [GitHub Releases](https://github.com/enorsona/cat-cursor/releases) 下载适合你系统的安装包。ZIP 和 tar.gz 版本解压后即可运行。
 
-| 系统 | 压缩包后缀 | 启动方式 |
+| 系统 | 文件名后缀 | 启动方式 |
 | --- | --- | --- |
+| macOS，Apple 芯片 | `macos-arm64.dmg` | 打开镜像，将 **Custom Cursor** 拖到「应用程序」，再双击启动 |
 | macOS，Apple 芯片 | `macos-arm64.tar.gz` | 在终端运行 `./cat-cursor` |
 | Windows x64 | `windows-x86_64.zip` | 双击 `cat-cursor.exe` |
 | Linux x86_64，Hyprland | `linux-x86_64.tar.gz` | 在 Hyprland 会话中运行 `./cat-cursor` |
+
+应用版在菜单栏显示黑色像素猫。首次从命令行版迁移时，请先退出旧版。若之前开启过登录自启，在新版中关掉再开启一次即可更新启动路径。两个版本共用用户配置和皮肤。应用版更新时会验证签名，整体替换应用包。命令行工具也在 `"/Applications/Custom Cursor.app/Contents/MacOS/cat-cursor"`。
 
 本文介绍当前源码。下载版的功能以对应版本的发布说明为准。项目改名后，程序名和配置目录仍保留 `cat-cursor`。下文的命令假设程序已在 `PATH` 中，直接在解压目录使用时，把 `cat-cursor` 换成 `./cat-cursor` 或 PowerShell 的 `.\cat-cursor.exe`。
 
@@ -39,7 +42,7 @@ Windows 下双击或开机自启动时，CC 默认不打开终端。需要排错
 | 纵向或横向滚动 | 随滚动方向翻滚，按住 Ctrl 时不翻滚 |
 | 来回摇动 | 小幅摇动时转圈冒爱心，快速大幅甩动时翻个跟头 |
 
-速度会随距离和心情变化，追赶和拖动都受皮肤设定的速度上限约束。停住光标后，少爷会先用后脚探一探，再慢慢退到一旁，给悬停提示留出位置。再等一会儿，他就会趴下睡着。在 macOS 上，他可以走过相邻屏幕的接缝。
+速度会随距离和心情变化，追赶和拖动都受皮肤设定的速度上限约束。停住光标后，少爷会先用后脚探一探，再慢慢退到一旁，给悬停提示留出位置。再等一会儿，他就会趴下睡着。在 Windows 和 macOS 上，他可以沿着原来的步伐走过相邻屏幕的接缝，副屏放在左侧或上方也能跟随。
 
 在 Hyprland 下，点击和滚轮反应需要相应 evdev 设备的读取权限。若只能看到角色跟随移动，先检查指针设备权限。
 
@@ -73,6 +76,10 @@ cat-cursor --share-skin examples/orbit
 
 「设置 → 语言 / Language」可即时切换界面语言。登录时启动、自动更新 CC、自动更新工坊皮肤默认都关闭，可以分别开启。自动更新在启动时和此后每 24 小时检查一次，程序更新重启后生效。
 
+在 `[display]` 中，`fps_limit`、`idle_fps`、`sleep_fps` 默认分别为 60、30、15。播放预览、交互和退避时恢复活跃帧率。完全隐藏时降至 10 帧。设 `dynamic_fps = false` 可固定帧率。内置猫咪可用 GPU 加速，排查渲染问题时可设置环境变量 `CAT_CURSOR_FORCE_CPU=1`。
+
+在 `[cat.follow]` 中，`speed` 只会进一步限速，0 表示沿用皮肤设定。`track_path = false` 可直接追逐当前位置。`fatigue` 控制疲劳程度，`keep_distance` 设置想留出的逻辑像素间距，`give_way_scale` 调整停留后退避的幅度。光标突然移到角色身上时，角色仍会按自己的速度让开。
+
 CC 优先读取 `--config` 指定的文件，其次是工作目录的 `config.toml`，最后是用户配置。macOS 和 Linux 的路径是 `~/.config/cat-cursor/config.toml`，Windows 是 `%APPDATA%\cat-cursor\config.toml`。
 
 下面的配置让少爷以 85% 大小出现，界面语言跟随系统。安装的皮肤可以在 `[skin_scales]` 下按 ID 单独设置大小。手动编辑后选「设置 → 重新加载配置与皮肤」。更多选项见[配置示例](config.example.toml)。
@@ -98,6 +105,8 @@ cargo build --release --locked
 ./target/release/cat-cursor
 ```
 
+在 Apple 芯片的 Mac 上，运行 [scripts/macos/package.sh](scripts/macos/package.sh) 可在 `dist/` 生成 DMG。详见[签名和更新验证](scripts/macos/README.md)。
+
 [cat-core](crates/cat-core) 负责追逐和行为，[cat-render](crates/cat-render) 绘制角色，[cat-app](crates/cat-app) 接入系统和工坊。服务端的部署和测试见[工坊说明](workshop/README.md)。
 
 ## 许可与致谢
@@ -105,3 +114,5 @@ cargo build --release --locked
 [MIT](LICENSE)
 
 感谢 **bitan_paul** 的 [Cat Cursor 原始演示](https://cat-cursor-xi.vercel.app/) 带来的创作灵感。
+
+感谢 **exlinoex** 对 [Windows 透明窗口](https://github.com/enorsona/cat-cursor/pull/3)的分析，以及 **saddit** 分享的 [GPU 性能实验](https://github.com/enorsona/cat-cursor/pull/5)和 [macOS 应用封装](https://github.com/enorsona/cat-cursor/issues/6)。

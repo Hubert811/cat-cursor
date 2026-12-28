@@ -14,13 +14,16 @@ CC はデスクトップの最前面にキャラクターを描きます。い�
 
 ## ダウンロードと起動
 
-[Git のリリースページ](https://git.neko-tail.wang/aria/cat-cursor/releases) または [GitHub Releases](https://github.com/enorsona/cat-cursor/releases) から、お使いの環境に合うファイルをダウンロードします。CC を置きたいフォルダーに展開し、その中で起動してください。
+[Git のリリースページ](https://git.neko-tail.wang/aria/cat-cursor/releases) または [GitHub Releases](https://github.com/enorsona/cat-cursor/releases) からお使いの環境に合うファイルを選んでください。ZIP と tar.gz は展開してから起動します。
 
 | 環境 | ファイル名の末尾 | 起動方法 |
 | --- | --- | --- |
+| macOS（Apple シリコン） | `macos-arm64.dmg` | ディスクイメージを開き、**Custom Cursor** を「アプリケーション」にドラッグしてからダブルクリック |
 | macOS（Apple シリコン） | `macos-arm64.tar.gz` | ターミナルで `./cat-cursor` を実行 |
 | Windows x64 | `windows-x86_64.zip` | `cat-cursor.exe` をダブルクリック |
 | Linux x86_64（Hyprland） | `linux-x86_64.tar.gz` | Hyprland のセッション内で `./cat-cursor` を実行 |
+
+起動するとメニューバーにドット絵の猫が表示されます。コマンドライン版から移行する場合は先に旧版を終了してください。ログイン時の起動を使っていた場合は、アプリ版で一度オフにしてからオンにすると起動先が更新されます。設定とスキンは共通です。アプリ版では署名を検証してアプリ全体を更新します。ターミナルからは `"/Applications/Custom Cursor.app/Contents/MacOS/cat-cursor"` も使えます。
 
 このガイドは現在のソースコードに対応しています。配布版で使える機能は各リリースの説明をご確認ください。実行ファイルと設定フォルダーには従来の `cat-cursor` という名前を使っています。以下のコマンドは `PATH` が通っている前提です。展開先から実行する場合は、`cat-cursor` を `./cat-cursor` に、PowerShell では `.\cat-cursor.exe` に置き換えてください。
 
@@ -39,7 +42,7 @@ Windows では、ダブルクリックやサインイン時の自動起動でコ
 | 縦または横にスクロール | スクロールの向きに転がる。Ctrl を押しながらの操作では転がらない |
 | カーソルを左右に振る | 小刻みに振るとハートを散らして回り、素早く大きく振ると宙返りする |
 
-追いかける速さは気分や距離で変わり、ドラッグ中もスキンごとの上限を守ります。カーソルが止まると、後ろ足でそっと足元を確かめ、ツールチップが見えるようにゆっくり下がります。しばらくすると、横になって昼寝を始めます。macOS では隣り合うディスプレイの境目も歩いて渡れます。
+追いかける速さは気分や距離で変わり、ドラッグ中もスキンごとの上限を守ります。カーソルが止まると、後ろ足でそっと足元を確かめ、ツールチップが見えるようにゆっくり下がります。しばらくすると、横になって昼寝を始めます。Windows と macOS では、隣のディスプレイがメイン画面の左や上にあっても、歩調を変えずに画面の境目を渡ります。
 
 Hyprland でクリックやスクロールに反応するには、該当する evdev デバイスの読み取り権限が必要です。カーソルは追うのにクリックに反応しない場合は、マウスのデバイス権限を確認してください。
 
@@ -73,6 +76,10 @@ cat-cursor --share-skin examples/orbit
 
 「設定 → 言語 / Language」で表示言語がすぐに切り替わります。ログイン時の起動、CC の自動更新、ワークショップから入れたスキンの自動更新は個別に設定でき、初期状態ではすべてオフです。自動更新を有効にすると起動時と以降 24 時間ごとに更新を確認します。CC 本体の更新は次回起動時に反映されます。
 
+`[display]` の `fps_limit`、`idle_fps`、`sleep_fps` の初期値はそれぞれ 60、30、15 です。プレビューや操作への反応、後ずさりの間は通常のフレームレートに戻り、完全に非表示の間は 10 fps になります。`dynamic_fps = false` で固定できます。内蔵の猫は対応機種で GPU を使います。描画の問題を調べる際は環境変数 `CAT_CURSOR_FORCE_CPU=1` を指定してください。
+
+`[cat.follow]` の `speed` でスキンの上限より遅くできます。0 はスキンの設定を使います。`track_path = false` なら現在のカーソル位置に向かいます。`fatigue` で疲れやすさ、`keep_distance` でカーソルとの目標距離（論理ピクセル）、`give_way_scale` で後ずさりの距離を調整できます。カーソルが突然重なっても、キャラクターは自分の速さで移動します。
+
 CC は `--config` で指定したファイルを優先し、指定がなければ作業ディレクトリの `config.toml`、次にユーザー設定の順で探します。ユーザー設定は macOS と Linux では `~/.config/cat-cursor/config.toml`、Windows では `%APPDATA%\cat-cursor\config.toml` にあります。
 
 次の例ではシャオイエを 85% の大きさで表示し、言語はシステムの設定に従います。インストールしたスキンの大きさは `[skin_scales]` に ID ごとに指定できます。手動で編集したら「設定 → 設定とスキンを再読み込み」を選んでください。ほかの項目は[設定例](config.example.toml)を参照してください。
@@ -98,6 +105,8 @@ cargo build --release --locked
 ./target/release/cat-cursor
 ```
 
+Apple シリコン搭載の Mac で [scripts/macos/package.sh](scripts/macos/package.sh) を実行すると `dist/` に DMG ができます。[署名と更新のテスト](scripts/macos/README.md)もご覧ください。
+
 [cat-core](crates/cat-core) は追跡と行動、[cat-render](crates/cat-render) は描画、[cat-app](crates/cat-app) は OS とワークショップとの連携を担当します。サーバーの構築とテストは[ワークショップのガイド](workshop/README.md)をご覧ください。
 
 ## ライセンスと謝辞
@@ -105,3 +114,5 @@ cargo build --release --locked
 [MIT](LICENSE)
 
 創作のきっかけをくださった **bitan_paul** さんに感謝します。[オリジナルの Cat Cursor デモ](https://cat-cursor-xi.vercel.app/)もぜひご覧ください。
+
+[Windows の透明ウィンドウ](https://github.com/enorsona/cat-cursor/pull/3)を調査してくださった **exlinoex** さん、[GPU の実験結果](https://github.com/enorsona/cat-cursor/pull/5)と [macOS アプリ](https://github.com/enorsona/cat-cursor/issues/6)を共有してくださった **saddit** さんに感謝します。

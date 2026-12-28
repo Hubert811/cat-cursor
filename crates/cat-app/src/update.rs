@@ -1,11 +1,14 @@
-//! Fetch only official stable releases, stage the verified executable next to
-//! the running binary and switch it for the next launch. Never extract paths.
+//! Stage verified stable releases for the next launch. Standalone binaries
+//! use flat archives. macOS apps swap as a unit to preserve their signature.
 use std::{
     fs,
     io::{Cursor, Read, Write},
     path::Path,
     sync::Mutex,
 };
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 use crate::{skins::Result, workshop};
 use semver::Version;
@@ -33,6 +36,14 @@ impl Target {
             ("windows", "x86_64") => Ok(Self::Windows),
             _ => Err("No official update for this platform".into()),
         }
+    }
+
+    fn bundle(self, exe: &Path) -> Option<&Path> {
+        let root = exe.ancestors().nth(3)?;
+        (matches!(self, Self::Mac)
+            && exe.ends_with("Contents/MacOS/cat-cursor")
+            && root.extension()?.eq_ignore_ascii_case("app"))
+        .then_some(root)
     }
 
     fn suffix(self) -> &'static str {
@@ -103,8 +114,20 @@ impl Release {
         )
     }
 
+    fn asset_for(&self, target: Target, exe: &Path) -> Result<&Asset> {
+        if target.bundle(exe).is_some() {
+            self.named_asset("macos-arm64.dmg")
+        } else {
+            self.asset(target)
+        }
+    }
+
     fn asset(&self, target: Target) -> Result<&Asset> {
-        let name = format!("cat-cursor-{}-{}", self.tag_name, target.suffix());
+        self.named_asset(target.suffix())
+    }
+
+    fn named_asset(&self, suffix: &str) -> Result<&Asset> {
+        let name = format!("cat-cursor-{}-{suffix}", self.tag_name);
         let url = format!("{DOWNLOAD}/{}/{name}", self.tag_name);
         let mut matches = self.assets.iter().filter(|a| a.name == name);
         let asset = matches.next().ok_or("Missing platform asset")?;
@@ -127,11 +150,16 @@ impl Release {
 }
 
 impl Asset {
-    fn executable(&self, data: &[u8], target: Target) -> Result<Vec<u8>> {
+    fn verify(&self, data: &[u8]) -> Result<()> {
         let checksum = format!("sha256:{}", workshop::digest(data));
         if self.size != data.len() || self.digest.as_ref() != Some(&checksum) {
             return Err("Release size or SHA-256 mismatch".into());
         }
+        Ok(())
+    }
+
+    fn executable(&self, data: &[u8], target: Target) -> Result<Vec<u8>> {
+        self.verify(data)?;
         let mut binary = Vec::new();
         let mut read = |name: &[u8], size: u64, file: &mut dyn Read| -> Result<()> {
             if name.is_empty()
@@ -246,19 +274,25 @@ pub fn check(install: bool) -> Result<Option<String>> {
         return Ok(None);
     };
     let target = Target::current()?;
-    let asset = release.asset(target)?;
+    let exe = std::env::current_exe()?;
+    let asset = release.asset_for(target, &exe)?;
     if install {
-        let exe = std::env::current_exe()?;
         if exe.file_name().and_then(|s| s.to_str()) != Some(target.binary()) {
             return Err("Only the installed cat-cursor executable can be updated".into());
         }
         let before = fs::metadata(&exe)?.modified()?;
         let data = workshop::release(&asset.browser_download_url, asset.size)?;
-        let binary = asset.executable(&data, target)?;
         if fs::metadata(&exe)?.modified()? != before {
             return Err("Installation changed during download".into());
         }
-        replace(&exe, &binary)?;
+        match target.bundle(&exe) {
+            #[cfg(target_os = "macos")]
+            Some(app) => {
+                asset.verify(&data)?;
+                macos::install(app, &data, &version.to_string())?;
+            }
+            _ => replace(&exe, &asset.executable(&data, target)?)?,
+        }
         *staged = Some(version.clone());
     }
     Ok(Some(version.to_string()))
@@ -336,6 +370,25 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn signed_app_requires_the_whole_dmg_and_cli_keeps_the_tarball() {
+        let mut release = mock_release(b"app");
+        let dmg = "cat-cursor-v1.2.3-macos-arm64.dmg";
+        let tar = "cat-cursor-v1.2.3-macos-arm64.tar.gz";
+        for name in [tar, dmg] {
+            let mut asset = mock_release(b"app").assets.pop().unwrap();
+            asset.name = name.to_owned();
+            asset.browser_download_url = format!("{DOWNLOAD}/v1.2.3/{name}");
+            release.assets.push(asset);
+        }
+        let cli = Path::new("/usr/local/bin/cat-cursor");
+        let app = Path::new("/Applications/Renamed.app/Contents/MacOS/cat-cursor");
+        assert_eq!(release.asset_for(Target::Mac, cli).unwrap().name, tar);
+        assert_eq!(release.asset_for(Target::Mac, app).unwrap().name, dmg);
+        release.assets.pop();
+        assert!(release.asset_for(Target::Mac, app).is_err());
     }
 
     #[test]
