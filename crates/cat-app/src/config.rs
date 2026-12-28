@@ -26,16 +26,16 @@ pub struct AppConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DisplayConfig {
-    #[serde(default)]
     pub language: Language,
-    #[serde(default = "default_true")]
     pub show_cat: bool,
     /// 兼容旧版配置字段；优先使用 [dot].mode
-    #[serde(default)]
     pub show_dot: Option<bool>,
-    #[serde(default = "default_fps")]
     pub fps_limit: u32,
+    pub dynamic_fps: bool,
+    pub idle_fps: u32,
+    pub sleep_fps: u32,
 }
 
 impl Default for DisplayConfig {
@@ -45,6 +45,9 @@ impl Default for DisplayConfig {
             show_cat: true,
             show_dot: None,
             fps_limit: 60,
+            dynamic_fps: true,
+            idle_fps: 30,
+            sleep_fps: 15,
         }
     }
 }
@@ -85,6 +88,7 @@ pub struct CatSectionConfig {
     pub spring_damping: f32,
     pub sit_after_secs: f32,
     pub idle_sleep_secs: f32,
+    pub follow: cat_core::FollowSettings,
 }
 
 impl Default for CatSectionConfig {
@@ -98,6 +102,7 @@ impl Default for CatSectionConfig {
             spring_damping: params.spring_damping,
             sit_after_secs: params.sit_after_secs,
             idle_sleep_secs: params.idle_sleep_secs,
+            follow: Default::default(),
         }
     }
 }
@@ -128,12 +133,6 @@ impl Default for SkinConfig {
     }
 }
 
-const fn default_true() -> bool {
-    true
-}
-const fn default_fps() -> u32 {
-    60
-}
 const fn default_dot_radius() -> f32 {
     4.0
 }
@@ -354,6 +353,7 @@ impl AppConfig {
     }
 
     pub fn load_skin(&self, world: &mut CatWorld, config_path: Option<&Path>) -> SkinSource {
+        world.set_follow(self.cat.follow);
         if let Some(skin) = &self.current {
             match skin.design() {
                 Ok(source) => {
@@ -1050,5 +1050,43 @@ mod tests {
                 ..PhysicsParams::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod follow_config_tests {
+    use super::*;
+    use cat_core::GlobalInput;
+    #[test]
+    fn follow_limit_survives_skin_changes_and_never_increases_a_skin_cap() {
+        for (setting, expected) in [(9000, 155.), (0, 155.), (50, 50.)] {
+            let mut cfg: AppConfig = toml::from_str(&format!(
+                "[cat.follow]\nspeed = {setting}\ntrack_path=false"
+            ))
+            .unwrap();
+            let mut world = CatWorld::new(cfg.to_physics_params());
+            cfg.load_skin(&mut world, None);
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/galleon-cel");
+            cfg.current = Some(Skin::read(&path).unwrap());
+            assert!(matches!(
+                cfg.load_skin(&mut world, None),
+                SkinSource::Cel(_)
+            ));
+            assert_eq!(world.movement().run, 155.);
+            world.push_input(GlobalInput::PointerMove { x: 200., y: 300. });
+            world.step(1. / 60.);
+            world.push_input(GlobalInput::PointerMove { x: 1700., y: 300. });
+            let mut peak = 0f32;
+            for _ in 0..600 {
+                let before = world.snapshot().cat_pos;
+                world.step(1. / 60.);
+                let pos = world.snapshot().cat_pos;
+                peak = peak.max((pos.0 - before.0).hypot(pos.1 - before.1) * 60.);
+            }
+            assert!(
+                (peak - expected).abs() < 0.1,
+                "configured={setting}, peak={peak}"
+            );
+        }
     }
 }

@@ -6,8 +6,8 @@ use crate::motion::{Motion, Point, ease, smooth};
 use crate::pursuit::Pursuit;
 use crate::shake::Shake;
 use crate::{
-    CatAction, CatCoat, Direction8, DotMode, GlobalInput, MouseButton, MovementProfile,
-    PhysicsParams, RenderState,
+    CatAction, CatCoat, Direction8, DotMode, FollowSettings, GlobalInput, MouseButton,
+    MovementProfile, PhysicsParams, RenderState,
 };
 
 const HIT: f32 = 0.4;
@@ -204,6 +204,17 @@ impl CatWorld {
         self.motion.movement
     }
 
+    /// Apply user preferences without changing skin limits or resetting the cat.
+    pub fn set_follow(&mut self, settings: FollowSettings) {
+        if self.motion.follow.track_path && !settings.track_path {
+            self.pursuit.direct(self.pointer.pos);
+        }
+        self.motion.follow = settings.normalized();
+        if self.motion.follow.give_way_scale == 0. && self.motion.resting() {
+            self.plant();
+        }
+    }
+
     pub fn mood(&self) -> &str {
         self.behavior.as_ref().map_or("calm", |b| &b.mood)
     }
@@ -211,7 +222,9 @@ impl CatWorld {
     fn emit(&mut self, event: Event) {
         if let Some(runtime) = &mut self.behavior {
             let distance = (self.pointer.pos - self.motion.pos).len();
-            let energy = self.pursuit.energy(runtime.personality());
+            let energy = self
+                .pursuit
+                .energy(runtime.personality(), self.motion.follow.fatigue);
             runtime.fire(event, self.clock, self.pointer.pos, energy, distance);
         }
     }
@@ -238,6 +251,7 @@ impl CatWorld {
             ..Self::new(self.params.clone())
         };
         next.motion.movement = self.motion.movement;
+        next.motion.follow = self.motion.follow;
         next.motion.turn_radius = self.motion.turn_radius;
         next.set_bounds(width, height);
         let local = Point(x, y);
@@ -268,8 +282,12 @@ impl CatWorld {
     }
 
     fn target(&self) -> Point {
-        let (x, y) = self.params.anchor_offset;
-        self.pointer.pos + Point(x, y)
+        self.pointer.pos + self.motion.anchor(&self.params)
+    }
+
+    fn plant(&mut self) {
+        let paw = self.motion.plant();
+        self.pursuit.reset(paw - self.motion.anchor(&self.params));
     }
 
     fn sleep_timing(&self) -> Option<SleepTiming> {
@@ -422,7 +440,7 @@ impl CatWorld {
             self.pointer.last_move = Some(self.clock);
             self.pointer.samples.push_back((self.clock, pos));
             self.pursuit.reset(pos);
-            self.motion.start(self.target(), self.params.scale());
+            self.motion.start(pos, &self.params);
             self.shake.reset(pos, self.clock);
             self.reset_idle();
             self.emit(Event::Spawn);
@@ -445,10 +463,13 @@ impl CatWorld {
         }
         let drift = (pos - self.pointer.resting_at).len();
         if let Some(paw) = self.motion.leave_rest(pos) {
-            let (x, y) = self.params.anchor_offset;
-            self.pursuit.reset(paw - Point(x, y));
+            self.pursuit.reset(paw - self.motion.anchor(&self.params));
         }
-        self.pursuit.record(pos);
+        if self.motion.follow.track_path {
+            self.pursuit.record(pos);
+        } else {
+            self.pursuit.direct(pos);
+        }
         // A watch belongs to one departure, not to each sample. Keep the
         // real trail and focus while the feet stay planted on the ground.
         if self.watch_until.is_none()
@@ -561,8 +582,7 @@ impl CatWorld {
         if self.behavior.as_ref().is_some_and(Runtime::playing_circle) {
             self.watch_until = None;
             self.shake.reset(self.pointer.pos, self.clock);
-            let (x, y) = self.params.anchor_offset;
-            self.pursuit.reset(self.motion.plant() - Point(x, y));
+            self.plant();
             self.pursuit.record(self.pointer.pos);
         }
     }
@@ -620,12 +640,12 @@ impl CatWorld {
         // A skin with a slow sprint may need to approach even from rest.
         // Never shorten that trip by speeding up to meet the strike timer.
         let miss = self.motion.miss(self.target(), scale);
-        let reachable =
-            self.motion.movement.run.min(self.params.max_speed) * strike.duration() * HIT;
+        let reachable = self.motion.run_limit(&self.params) * strike.duration() * HIT;
         if !self.action.is_striking()
             && self.paws.queue.is_empty()
             && (miss > reachable
                 || !self.motion.resting()
+                    && self.motion.follow.keep_distance == 0.
                     && (self.target() - self.motion.pos).floor(scale).len()
                         > crate::PAW_REACH + 30.)
         {
@@ -745,7 +765,7 @@ impl CatWorld {
                     && !self.pursuit.active()
                     && self.motion.settled()
                     && self.shake.center.is_none()
-                    && self.motion.resting()
+                    && (self.motion.resting() || self.motion.follow.give_way_scale == 0.)
                     && self.idle >= f64::from(self.params.sit_after_secs)
                     && !self.behavior.as_ref().is_some_and(Runtime::blocks_rest)
                 {
@@ -865,11 +885,12 @@ impl CatWorld {
                 .is_some_and(|time| self.clock - time > pause);
         if matches!(self.action, Idle | Walk | Run)
             && !self.motion.resting()
+            && self.motion.follow.give_way_scale > 0.
             && self.paws.drag_origin.is_none()
             && self.paws.queue.is_empty()
             && self.shake.center.is_none()
             && hold == 0.
-            && (self.target() - self.motion.pos).len() < 100. * scale
+            && self.motion.ready_to_retreat(self.target(), scale)
             && (arriving || (!self.pursuit.active() && self.idle > pause && self.motion.settled()))
         {
             self.motion
@@ -905,6 +926,7 @@ impl CatWorld {
                 dt,
                 &self.params,
                 self.motion.movement,
+                self.motion.follow,
                 velocity.len(),
                 personality,
             );
@@ -969,16 +991,12 @@ impl CatWorld {
             || matches!(self.action, Sit | LieDown | Sleep | SpinFall)
             || (self.action == WakeUp && !self.fast_wake);
         let (target, speed) = self.steer(dt, velocity, hold);
-        let focus = if puzzled {
-            self.motion.pos
-        } else {
-            self.target()
-        };
+        let cursor = (!puzzled).then_some(self.pointer.pos);
         // During a slow start the wake animation can play, but the eyes
         // should already use the idle tracking pose rather than sleeping.
         let pose = if watching { Idle } else { self.action };
         self.motion
-            .update(dt, &self.params, target, speed, focus, pose);
+            .update(dt, &self.params, target, speed, cursor, pose);
         if !self.action.is_striking()
             && !self.motion.delay_strike(self.target(), scale)
             && let Some(strike) = self.paws.queue.pop_front()

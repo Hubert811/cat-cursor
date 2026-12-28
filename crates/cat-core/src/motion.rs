@@ -4,7 +4,8 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::ops::{Add, Mul, Sub};
 
 use crate::{
-    CatAction, ELEV_SIN, MODEL_SCALE, MovementMode, MovementProfile, PAW_REACH, PhysicsParams,
+    CatAction, ELEV_SIN, FollowSettings, MODEL_SCALE, MovementMode, MovementProfile, PAW_REACH,
+    PhysicsParams,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -89,6 +90,38 @@ impl PhysicsParams {
     }
 }
 
+// The ground origin lies between the paws. At 1x the projected head, ears
+// and mane rise well above that plane, particularly when looking north.
+const FACE_RESERVE: f32 = 62.;
+const HEAD_RISE: f32 = 54.;
+// Model units beyond the toe for the widest two-paw impact marks.
+const PAW_FLASH: f32 = 30.;
+
+impl FollowSettings {
+    fn clearance(self, scale: f32) -> f32 {
+        if self.keep_distance > 0. {
+            self.keep_distance + (FACE_RESERVE * scale / MODEL_SCALE).max(PAW_REACH * scale)
+        } else {
+            0.
+        }
+    }
+
+    /// The spring works on the floor. Convert the requested screen-space
+    /// clearance along the current heading before steering or aiming a paw.
+    fn floor_reach(self, dir: Point, scale: f32) -> f32 {
+        if self.keep_distance > 0. {
+            let screen = dir.screen(scale);
+            let length = screen.len();
+            let upward = (-screen.1 / length).max(0.);
+            let face = self.clearance(scale) + upward * HEAD_RISE * scale / MODEL_SCALE;
+            let strike = self.keep_distance + (PAW_REACH + PAW_FLASH) * length;
+            face.max(strike) / length
+        } else {
+            PAW_REACH
+        }
+    }
+}
+
 /// A short backwards walk, anchored to the original hover position.
 /// Lock the side once chosen, even when the cat changes posture.
 #[derive(Clone, Debug)]
@@ -128,11 +161,19 @@ impl Retreat {
         area / (1. - ramp)
     }
 
-    fn destination(&self, scale: f32) -> Point {
+    fn destination(&self, scale: f32, follow: FollowSettings) -> Point {
         let size = scale / MODEL_SCALE;
         // Reserve a tooltip-sized strip, plus the projected face. Rendering
         // enforces the exact visible outline against the OS work area.
-        let mut point = self.cursor + Point(self.side * (76. + 62. * size), -10. - 16. * size);
+        let mut point =
+            self.cursor + Point(self.side * (76. + FACE_RESERVE * size), -10. - 16. * size);
+        if follow.keep_distance > 0. {
+            let dx = (point.0 - self.cursor.0) * self.side;
+            point.0 = self.cursor.0 + self.side * dx.max(follow.clearance(scale));
+        }
+        if follow.give_way_scale != 1. {
+            point = self.from + (point - self.from) * follow.give_way_scale;
+        }
         if let Some(bounds) = self.bounds {
             let margin = (26. * size).min(bounds.1 * 0.5);
             point.1 = point.1.clamp(margin, bounds.1 - margin);
@@ -163,6 +204,7 @@ pub(crate) struct Motion {
     pub lift: f32,
     pub gait: CatAction,
     pub movement: MovementProfile,
+    pub follow: FollowSettings,
     pub turn_radius: Option<f32>,
     pub mode: MovementMode,
     pub phase: f32,
@@ -188,19 +230,42 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
-    pub fn start(&mut self, target: Point, scale: f32) {
-        self.aim = target;
+    pub fn run_limit(&self, params: &PhysicsParams) -> f32 {
+        self.movement.run.min(self.follow.limit(params.max_speed))
+    }
+
+    pub fn anchor(&self, params: &PhysicsParams) -> Point {
+        let (x, y) = params.anchor_offset;
+        let offset = Point(x, y);
+        if self.follow.keep_distance == 0. {
+            return offset;
+        }
+        // An inward offset could put the dash target inside the exclusion
+        // radius forever. Preserve its sideways and outward components.
+        let dir = Point::heading(self.yaw).screen(1.);
+        offset - dir * (offset.dot(dir).max(0.) / dir.dot(dir))
+    }
+
+    pub fn start(&mut self, cursor: Point, params: &PhysicsParams) {
+        let scale = params.scale();
         self.scale = scale;
-        self.yaw = self.edge_heading(target, scale, 3.0 * FRAC_PI_4);
+        self.yaw = self.edge_heading(cursor + self.anchor(params), scale, 3.0 * FRAC_PI_4);
         self.desired_yaw = self.yaw;
-        self.pos = target - self.reach(scale);
+        self.aim = cursor + self.anchor(params);
+        self.pos = self.aim - self.reach(scale);
+        self.keep_clear(cursor);
         self.stride = 1.0;
     }
 
     pub fn rescale(&mut self, scale: f32) {
         if self.scale != scale && self.scale > 0. {
             self.pos = if let Some(rest) = &self.retreat {
-                self.pos + (rest.destination(scale) - rest.destination(self.scale)) * rest.progress
+                self.pos
+                    + (rest.destination(scale, self.follow)
+                        - rest.destination(self.scale, self.follow))
+                        * rest.progress
+            } else if self.follow.keep_distance > 0. {
+                self.pos + (self.reach(self.scale) - self.reach(scale))
             } else {
                 self.pos + self.reach(self.scale - scale)
             };
@@ -209,14 +274,52 @@ impl Motion {
     }
 
     fn reach(&self, scale: f32) -> Point {
-        (Point::heading(self.yaw) * PAW_REACH).screen(scale)
+        let dir = Point::heading(self.yaw);
+        (dir * self.follow.floor_reach(dir, scale)).screen(scale)
+    }
+
+    /// The guide may trail the real cursor, or a user offset may point
+    /// inward. Enforce clearance before applying the physical step limit.
+    fn keep_clear(&mut self, cursor: Point) {
+        if self.follow.keep_distance == 0. {
+            return;
+        }
+        let radius = self.follow.clearance(self.scale);
+        // Check the closest point on the projected segment from paws to
+        // head. This also covers an off-axis cursor during turns and retreat.
+        let rise = HEAD_RISE * self.scale / MODEL_SCALE;
+        let above = (self.pos.1 - cursor.1).clamp(0., rise);
+        let origin = cursor + Point(0., above);
+        let delta = self.pos - origin;
+        let distance = delta.len();
+        if distance < radius {
+            self.pos = if distance > 0.001 {
+                origin + delta * (radius / distance)
+            } else {
+                cursor - self.reach(self.scale)
+            };
+        }
     }
 
     pub fn miss(&self, target: Point, scale: f32) -> f32 {
         (target - self.pos - self.reach(scale)).len()
     }
 
+    pub fn ready_to_retreat(&self, target: Point, scale: f32) -> bool {
+        if self.follow.keep_distance > 0. {
+            // A north-facing pet can be farther than the normal hover radius
+            // even at perfect alignment. Check the gap left to travel instead.
+            self.miss(target, scale) < (100. - PAW_REACH) * scale
+        } else {
+            (target - self.pos).len() < 100. * scale
+        }
+    }
+
     pub fn correction(&self, target: Point, scale: f32, side: f32) -> Point {
+        if self.follow.keep_distance > 0. {
+            // Center the paw on the facing line without reaching into the gap.
+            return Point(-side, 0.);
+        }
         let dir = Point::heading(self.yaw);
         let to = (target - self.pos).floor(scale);
         Point(to.dot(dir.left()) - side, to.dot(dir) - PAW_REACH).limited(26.0)
@@ -258,8 +361,7 @@ impl Motion {
             .velocity
             .len()
             .max(self.movement.slow)
-            .min(self.movement.run)
-            .min(params.max_speed);
+            .min(self.run_limit(params));
         Some((speed / radius).min(17.))
     }
 
@@ -373,11 +475,11 @@ impl Motion {
             strides: 0.,
             stride_scale: 1.,
         };
-        let route = rest.destination(scale) - self.pos;
+        let route = rest.destination(scale, self.follow) - self.pos;
         // A normal walk covers 40 model units at 2.4 cycles/sec. Back up
         // with shorter steps. A small pet still has a fixed tooltip to clear.
         let speed = (32. * 2.05 * MODEL_SCALE * (scale / MODEL_SCALE).sqrt())
-            .min(self.movement.reverse.min(max_speed) * (1. - Retreat::RAMP));
+            .min(self.movement.reverse.min(self.follow.limit(max_speed)) * (1. - Retreat::RAMP));
         rest.duration = (route.len() / speed).max(0.52);
         let cycles = route.floor(scale).len() / 32.;
         rest.strides = cycles.min(rest.duration * 2.2).round().max(1.);
@@ -397,11 +499,8 @@ impl Motion {
         limit: f32,
         turn_limit: Option<f32>,
     ) {
-        let rest = self.retreat.as_mut().unwrap();
-        let end = rest.destination(self.scale);
         if striking {
-            let reach = (Point::heading(self.yaw) * PAW_REACH).screen(self.scale);
-            let goal = target - reach;
+            let goal = target - self.reach(self.scale);
             let delta = goal - self.pos;
             if delta.len() <= limit * dt {
                 self.pos = goal;
@@ -410,6 +509,8 @@ impl Motion {
                 self.pos = self.pos + delta.limited(limit * dt);
             }
         } else {
+            let rest = self.retreat.as_mut().unwrap();
+            let end = rest.destination(self.scale, self.follow);
             // A slower skin can be loaded while a paw is in the air. Stretch
             // the remaining time without jumping back to an earlier pose.
             let duration = (end - rest.from).len() / (limit * (1. - Retreat::RAMP));
@@ -442,7 +543,7 @@ impl Motion {
         params: &PhysicsParams,
         target: Point,
         velocity: Point,
-        focus: Point,
+        cursor: Option<Point>,
         action: CatAction,
     ) {
         let scale = params.scale();
@@ -453,7 +554,7 @@ impl Motion {
         let previous_vel = self.velocity.floor(scale);
         let input_vel = velocity.floor(scale);
         let retreating = self.resting() && !action.is_striking();
-        let limit = params.max_speed.min(if retreating {
+        let limit = self.follow.limit(params.max_speed).min(if retreating {
             self.movement.reverse
         } else {
             self.movement.run
@@ -469,8 +570,11 @@ impl Motion {
             let steps = (dt / 0.006).ceil().max(1.) as u32;
             for i in 1..=steps {
                 let goal = self.aim + (target - self.aim) * (i as f32 / steps as f32);
-                self.follow(dt / steps as f32, params, goal, input_vel, turn_limit);
+                self.follow_step(dt / steps as f32, params, goal, input_vel, turn_limit);
             }
+        }
+        if let Some(cursor) = cursor {
+            self.keep_clear(cursor);
         }
         // This final screen-space bound also covers turning, drag, wheel,
         // shake recovery and returning from a hover, regardless of scale.
@@ -537,6 +641,7 @@ impl Motion {
             self.tail += self.tail_speed * dt * 0.25;
         }
         // The paws follow the route while the eyes track the live pointer.
+        let focus = cursor.map_or(self.pos, |p| p + self.anchor(params));
         let look = (focus - self.pos).floor(scale);
         let gaze = if tracking && look.len() > PAW_REACH * 0.5 {
             let angle = wrap(self.yaw - look.angle());
@@ -577,7 +682,7 @@ impl Motion {
         }
     }
 
-    fn follow(
+    fn follow_step(
         &mut self,
         dt: f32,
         params: &PhysicsParams,
@@ -632,11 +737,12 @@ impl Motion {
         self.turn_speed = (self.turn_speed + accel * dt).clamp(-rate, rate);
         self.yaw = wrap(self.yaw + self.turn_speed * dt);
         let dir = Point::heading(self.yaw);
+        let reach = self.follow.floor_reach(dir, scale);
+        let limit = self.run_limit(params);
         if let Some(speed) = &mut self.dash_speed {
             // Dash distance and available travel are both measured on screen.
             // The paw starts its wind-up only when the remaining gap is small.
-            let delta = target - (dir * PAW_REACH).screen(scale) - self.pos;
-            let limit = self.movement.run.min(params.max_speed);
+            let delta = target - (dir * reach).screen(scale) - self.pos;
             *speed = (*speed + limit * dt / 0.07)
                 .min(limit)
                 .min(delta.len() / 0.055 + 40.);
@@ -649,18 +755,18 @@ impl Motion {
         }
         let mut step = Point::default();
         if self.turn.is_some() {
-            step = (error - dir * PAW_REACH).limited(700. * dt);
+            step = (error - dir * reach).limited(700. * dt);
         } else {
             // Tow from outside paw reach, back-step inside it. Teleports
             // accelerate into a short dash instead of snapping across a screen.
-            let excess = (distance - PAW_REACH).max(0.);
+            let excess = (distance - reach).max(0.);
             if excess > 0. {
                 let pull = (excess * ease(dt, 0.026)).max(excess - 34.);
                 step = error * (pull / distance);
             }
             let remaining = error - step;
             let range = remaining.len();
-            let miss = remaining - dir * PAW_REACH;
+            let miss = remaining - dir * reach;
             let align = if range < 0.45 * PAW_REACH {
                 1.
             } else {
@@ -671,7 +777,7 @@ impl Motion {
                 * align
                 * (1. - 0.92 * smooth(260., 700., pace))
                 * if self.reversing { 0.15 } else { 1. }
-                * if range < PAW_REACH + 0.5 { 1. } else { 0.4 };
+                * if range < reach + 0.5 { 1. } else { 0.4 };
             let reverse = -velocity.dot(dir);
             let sidestep = smooth(4., 13., self.backing) * (1. - smooth(95., 125., pace));
             step = step
@@ -694,10 +800,7 @@ impl Motion {
                 }
             }
         }
-        self.pos = self.pos
-            + step
-                .screen(scale)
-                .limited(params.max_speed.min(self.movement.run) * dt);
+        self.pos = self.pos + step.screen(scale).limited(limit * dt);
     }
 
     fn step_gait(&mut self, dt: f32, params: &PhysicsParams, forward: f32, action: CatAction) {
@@ -706,7 +809,8 @@ impl Motion {
         // affect how far the feet reach, never the skin's speed thresholds.
         let speed = self.velocity.len();
         let base = MovementProfile::default();
-        let walk_factor = (self.movement.slow / base.slow).min(1.);
+        // A very low user ceiling can sit below the normal idle threshold.
+        let walk_factor = (self.follow.limit(self.movement.slow) / base.slow).min(1.);
         let run_at = self.movement.brisk * (params.run_speed_on / base.brisk);
         self.slow_time = if speed < params.walk_speed_off * walk_factor {
             self.slow_time + dt

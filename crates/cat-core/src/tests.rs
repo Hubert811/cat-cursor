@@ -994,4 +994,5 @@ fn fast_circle_takes_a_shortcut_without_jumping_or_replaying_the_loop() {
 }
 
 mod circle;
+mod follow;
 mod movement;

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use crate::behavior::Personality;
 use crate::motion::{Point, ease, smooth};
-use crate::{MovementProfile, PhysicsParams};
+use crate::{FollowSettings, MovementProfile, PhysicsParams};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Pursuit {
@@ -71,6 +71,13 @@ impl Pursuit {
         }
     }
 
+    /// Discard unused waypoints without resetting momentum or moving the guide.
+    pub fn direct(&mut self, pos: Point) {
+        self.path.clear();
+        self.remaining = 0.;
+        self.record(pos);
+    }
+
     pub fn position(&self) -> Point {
         self.at
     }
@@ -97,9 +104,10 @@ impl Pursuit {
             (effort - self.fatigue) * ease(dt, if effort > self.fatigue { 8. } else { 3. });
     }
 
-    pub fn energy(&self, p: Personality) -> f32 {
+    pub fn energy(&self, p: Personality, fatigue: f32) -> f32 {
         let fatigue_cost = 0.68 - 0.64 * (p.stamina - 0.5);
-        (self.interest + 0.6 * (p.curiosity - 0.5) - fatigue_cost * self.fatigue).clamp(0., 1.)
+        (self.interest + 0.6 * (p.curiosity - 0.5) - fatigue_cost * self.fatigue * fatigue)
+            .clamp(0., 1.)
     }
 
     /// Aim a short distance ahead on ordinary bends. As the unused route
@@ -141,13 +149,14 @@ impl Pursuit {
         dt: f32,
         params: &PhysicsParams,
         movement: MovementProfile,
+        follow: FollowSettings,
         pointer_speed: f32,
         personality: Personality,
     ) -> (Point, Point) {
         let before = self.at;
-        let drive = self.energy(personality);
+        let drive = self.energy(personality, follow.fatigue);
         let size = params.cat_scale.sqrt().clamp(0.75, 1.5);
-        let limit = movement.run.min(params.max_speed);
+        let limit = movement.run.min(follow.limit(params.max_speed));
         let gap = (self.path.back().copied().unwrap_or(before) - before).len();
         self.shortcut(gap, size);
         if !self.active() && self.remaining < (17. - 10. * drive) * size {
