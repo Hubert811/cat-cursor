@@ -8,7 +8,6 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{info, warn};
 use winit::{
     application::ApplicationHandler,
-    dpi::{PhysicalPosition, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowAttributes, WindowId, WindowLevel},
@@ -21,6 +20,8 @@ use crate::tray::{TrayCommand, TrayController};
 mod layered;
 #[cfg(target_os = "macos")]
 mod macos_display;
+#[cfg(any(windows, test))]
+mod windows_display;
 #[cfg(target_os = "windows")]
 mod windows_renderer;
 #[cfg(any(target_os = "windows", test))]
@@ -29,6 +30,40 @@ mod windows_startup;
 use windows_renderer::WindowsRenderer as DesktopRenderer;
 #[cfg(target_os = "macos")]
 type DesktopRenderer = CatRenderer<'static>;
+
+/// Only external edges need a safety margin. Across a shared edge add
+/// the intersection strip to the walkable regions, including the seam.
+fn connect_work_areas(
+    mut areas: Vec<[f32; 4]>,
+    edges: impl Fn(usize) -> [f64; 4],
+) -> Vec<[f32; 4]> {
+    let count = areas.len();
+    for i in 0..count {
+        let [ax, ay, aw, ah] = areas[i];
+        let [_, _, right, bottom] = edges(i);
+        for j in 0..count {
+            if i == j {
+                continue;
+            }
+            let [bx, by, bw, bh] = areas[j];
+            let [left, top, _, _] = edges(j);
+            if right == left {
+                let y = ay.max(by);
+                let h = (ay + ah).min(by + bh) - y;
+                if h > 0. {
+                    areas.push([ax, y, bx + bw - ax, h]);
+                }
+            } else if bottom == top {
+                let x = ax.max(bx);
+                let w = (ax + aw).min(bx + bw) - x;
+                if w > 0. {
+                    areas.push([x, ay, w, by + bh - ay]);
+                }
+            }
+        }
+    }
+    areas
+}
 
 struct WinMacApp {
     config: AppConfig,
@@ -43,13 +78,16 @@ struct WinMacApp {
     renderer: Option<DesktopRenderer>,
     tray: Option<TrayController>,
     #[cfg(target_os = "windows")]
-    window_origin_logical: (f32, f32),
+    outputs: Vec<Arc<Window>>,
+    #[cfg(windows)]
+    layout: Option<windows_display::Layout>,
     #[cfg(target_os = "macos")]
     layout: Option<macos_display::Layout>,
-    #[cfg(target_os = "macos")]
     retry_displays_after: Option<Instant>,
     scale_factor: f32,
     last_tick: Instant,
+    pacing: super::pacing::FramePacer,
+    interval: Duration,
 
     #[cfg(target_os = "macos")]
     _mac_monitor: Option<macos_native::GlobalMouseMonitor>,
@@ -74,13 +112,13 @@ impl WinMacApp {
             renderer: None,
             tray: None,
             #[cfg(target_os = "windows")]
-            window_origin_logical: (0.0, 0.0),
-            #[cfg(target_os = "macos")]
+            outputs: Vec::new(),
             layout: None,
-            #[cfg(target_os = "macos")]
             retry_displays_after: None,
             scale_factor: 1.0,
             last_tick: Instant::now(),
+            pacing: Default::default(),
+            interval: Duration::ZERO,
             #[cfg(target_os = "macos")]
             _mac_monitor: None,
         }
@@ -91,31 +129,133 @@ impl WinMacApp {
             .load_skin(&mut self.world, self.config_path.as_deref())
     }
 
-    fn create_overlay(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        attrs: WindowAttributes,
-    ) -> Result<(Arc<Window>, DesktopRenderer), String> {
-        let create_window = || create_overlay_window(event_loop, attrs.clone());
-        let window = create_window()?;
-        let gpu = create_gpu_renderer(&window, || self.load_skin());
-        #[cfg(target_os = "macos")]
-        return Ok((window, gpu?));
+    #[cfg(target_os = "macos")]
+    fn start_overlays(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let mut attrs = overlay_attributes();
+        if let Some(m) = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+        {
+            attrs = attrs.with_position(m.position()).with_inner_size(m.size());
+        }
+        let window = create_overlay_window(event_loop, attrs)?;
+        let gpu = create_gpu_renderer(&window, || self.load_skin())?;
+        self.scale_factor = window.scale_factor() as f32;
+        self.window = Some(window);
+        self.renderer = Some(gpu);
+        self._mac_monitor = Some(macos_native::GlobalMouseMonitor::install(
+            self.input_tx.clone(),
+        ));
+        Ok(())
+    }
 
-        #[cfg(target_os = "windows")]
-        match gpu {
-            Ok(renderer) => Ok((window, DesktopRenderer::Gpu(Box::new(renderer)))),
-            Err(err) => {
-                // A Vulkan/GL probe can leave a child surface on the HWND.
-                // A layered bitmap needs its own clean window for per-pixel color.
-                warn!(%err, "{}", tr!(
-                    "改用 Windows 分层窗口绘制桌宠",
-                    "Windows のレイヤードウィンドウで描画します",
-                    "Using a Windows layered bitmap for transparency"
-                ));
-                let fresh = create_window()?;
-                let renderer = DesktopRenderer::layered(&fresh, self.load_skin())?;
-                Ok((fresh, renderer))
+    #[cfg(windows)]
+    fn start_overlays(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        self.sync_displays(event_loop)?;
+        windows_native::spawn_rdev_listener(self.input_tx.clone());
+        Ok(())
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if let Err(err) = self.sync_displays(event_loop) {
+            self.retry_displays_after = Some(Instant::now() + Duration::from_secs(5));
+            warn!(%err, "{}", tr!(
+                "无法更新桌面屏幕布局",
+                "ディスプレイの配置を更新できませんでした",
+                "Could not update display layout"
+            ));
+        }
+        self.poll_platform_input();
+        let cmds = self
+            .tray
+            .as_mut()
+            .map(|t| t.poll_commands(&self.config, &mut self.config_path, &mut self.world))
+            .unwrap_or_default();
+        for cmd in cmds {
+            match cmd {
+                TrayCommand::ToggleCat => {
+                    self.world.show_cat = !self.world.show_cat;
+                    if let Some(tray) = &mut self.tray {
+                        tray.set_visible(self.world.show_cat);
+                    }
+                }
+                TrayCommand::Preview(input) => self.world.push_input(input),
+                TrayCommand::SetLanguage(language) => {
+                    self.config.set_language(language, &mut self.config_path);
+                    if let Some(tray) = &mut self.tray {
+                        tray.set_active_language(language, self.world.params.cat_scale);
+                        tray.sync_skin(&self.config);
+                    }
+                }
+                TrayCommand::SetScale(scale) => {
+                    let active = self.config.set_scale(scale, &mut self.config_path);
+                    self.world.set_scale(active);
+                    if let Some(tray) = self.tray.as_ref() {
+                        tray.set_active_scale(active);
+                    }
+                }
+                TrayCommand::SetDotMode(mode) => {
+                    self.world.dot_mode = mode;
+                    if let Some(tray) = self.tray.as_ref() {
+                        tray.set_active_dot_mode(mode);
+                    }
+                    info!(
+                        ?mode,
+                        "{}",
+                        tr!(
+                            "切换定位圆点模式",
+                            "カーソルマーカーの表示方法を変更しました",
+                            "Changed the cursor marker mode"
+                        )
+                    );
+                }
+                TrayCommand::SetCoat(coat) => {
+                    let skin = activate_skin(&mut self.world, coat, SkinSource::ProceduralVector);
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.reload_skin(skin);
+                    }
+                    if let Some(tray) = self.tray.as_mut() {
+                        tray.use_temporary_coat(&mut self.config, coat);
+                    }
+                    info!(
+                        coat = coat.id(),
+                        "{}",
+                        tr!(
+                            "切换猫咪皮肤",
+                            "猫の種類を変更しました",
+                            "Changed the cat’s coat"
+                        )
+                    );
+                }
+                TrayCommand::ReloadConfig => self.reload_config(),
+                TrayCommand::Quit => {
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        self.world.step(dt);
+
+        let snap = self.world.snapshot();
+        self.interval = self.pacing.interval(&self.config.display, &snap, now);
+        if let Some(renderer) = self.renderer.as_mut() {
+            match renderer.render(&snap, &self.dot_style, self.world.params.cat_scale) {
+                Ok(()) => {}
+                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    renderer.reconfigure_surface();
+                }
+                Err(wgpu::SurfaceError::Timeout) => {}
+                Err(err) => {
+                    warn!(%err, "{}", tr!(
+                        "渲染帧异常",
+                        "フレームを描画できませんでした",
+                        "Could not render the frame",
+                    ))
+                }
             }
         }
     }
@@ -162,10 +302,10 @@ impl WinMacApp {
 
     #[cfg(target_os = "windows")]
     fn pointer_moved(&mut self, x: f32, y: f32) {
-        self.world.push_input(GlobalInput::PointerMove {
-            x: x / self.scale_factor - self.window_origin_logical.0,
-            y: y / self.scale_factor - self.window_origin_logical.1,
-        });
+        if let Some(layout) = &self.layout {
+            let (x, y) = layout.point(x, y);
+            self.world.push_input(GlobalInput::PointerMove { x, y });
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -309,80 +449,22 @@ impl ApplicationHandler for WinMacApp {
             return;
         }
 
-        let monitor = event_loop
-            .primary_monitor()
-            .or_else(|| event_loop.available_monitors().next());
-        let (pos, size, _scale) = match monitor {
-            Some(m) => (m.position(), m.size(), m.scale_factor() as f32),
-            None => (
-                PhysicalPosition::new(0, 0),
-                PhysicalSize::new(1920, 1080),
-                1.0,
-            ),
-        };
-
-        let attrs = overlay_attributes()
-            .with_position(pos)
-            .with_inner_size(size);
-        #[cfg(target_os = "windows")]
-        let attrs = windows_startup::attributes(attrs);
-
-        let (window, renderer) = match self.create_overlay(event_loop, attrs) {
-            Ok(overlay) => overlay,
-            Err(err) => {
-                self.fatal_error = Some(err);
-                event_loop.exit();
-                return;
-            }
-        };
-        let inner = window.inner_size();
-        self.scale_factor = window.scale_factor() as f32;
-        #[cfg(target_os = "windows")]
-        {
-            let inner_pos = window.inner_position().unwrap_or(pos);
-            self.window_origin_logical = (
-                inner_pos.x as f32 / self.scale_factor,
-                inner_pos.y as f32 / self.scale_factor,
-            );
+        if let Err(err) = self.start_overlays(event_loop) {
+            self.fatal_error = Some(err);
+            event_loop.exit();
+            return;
         }
-
-        #[cfg(target_os = "macos")]
-        {
-            self._mac_monitor = Some(macos_native::GlobalMouseMonitor::install(
-                self.input_tx.clone(),
-            ));
-        }
-
+        let inner = self
+            .window
+            .as_ref()
+            .expect("initialized primary window")
+            .inner_size();
         self.tray = Some(TrayController::try_new(
             self.world.coat,
             self.world.dot_mode,
             self.world.params.cat_scale,
             &self.config,
         ));
-        #[cfg(target_os = "windows")]
-        {
-            if let Err(err) = windows_startup::present_then_show(
-                |reconfigure| {
-                    if reconfigure {
-                        renderer.reconfigure_surface();
-                    }
-                    renderer.present_transparent_frame()
-                },
-                || window.set_visible(true),
-                || windows_native::configure_overlay_window(&window),
-            ) {
-                self.fatal_error = Some(tr_format!(
-                    "无法提交首帧透明画面：{err}",
-                    "透明な初期フレームを表示できませんでした：{err}",
-                    "Could not present the first transparent frame: {err}"
-                ));
-                event_loop.exit();
-                return;
-            }
-            windows_native::spawn_rdev_listener(self.input_tx.clone());
-        }
-        self.renderer = Some(renderer);
-        self.window = Some(window);
         self.last_tick = Instant::now();
         info!(
             width = inner.width,
@@ -398,174 +480,50 @@ impl ApplicationHandler for WinMacApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        // Ignore queued events belonging to a discarded GPU probe window.
+        #[cfg(windows)]
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) && let Some(win) = self.outputs.iter().find(|w| w.id() == id)
+        {
+            // Process the complete monitor layout at the next tick. Queued
+            // per-window geometry must never change pointer coordinates.
+            if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+                windows_native::configure_overlay_window(win);
+            }
+            self.retry_displays_after = None;
+        }
+        // Secondary overlays are clipped views. Only the primary advances time.
         if self.window.as_ref().is_none_or(|win| win.id() != id) {
             return;
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            // AppKit delivers pending geometry events after setFrame. On macOS
-            // the current NSScreen geometry is applied together at redraw.
-            #[cfg(target_os = "windows")]
-            WindowEvent::Moved(new_pos) => {
-                self.window_origin_logical = (
-                    new_pos.x as f32 / self.scale_factor,
-                    new_pos.y as f32 / self.scale_factor,
-                );
-            }
-            #[cfg(target_os = "windows")]
-            WindowEvent::Resized(new_size) => {
-                if let Some(renderer) = self.renderer.as_mut()
-                    && let Err(err) =
-                        renderer.resize(new_size.width, new_size.height, self.scale_factor)
-                {
-                    self.fatal_error = Some(err);
-                    event_loop.exit();
-                }
-            }
-            #[cfg(target_os = "windows")]
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale_factor = scale_factor as f32;
-                if let (Some(win), Some(renderer)) = (self.window.as_ref(), self.renderer.as_mut())
-                {
-                    if let Ok(pos) = win.inner_position() {
-                        self.window_origin_logical = (
-                            pos.x as f32 / self.scale_factor,
-                            pos.y as f32 / self.scale_factor,
-                        );
-                    }
-                    let s = win.inner_size();
-                    if let Err(err) = renderer.resize(s.width, s.height, self.scale_factor) {
-                        self.fatal_error = Some(err);
-                        event_loop.exit();
-                        return;
-                    }
-                    windows_native::configure_overlay_window(win);
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                #[cfg(target_os = "windows")]
-                if let Some(renderer) = self.renderer.as_ref() {
-                    let (width, height) = renderer.viewport_logical();
-                    self.world.set_bounds(width, height);
-                }
-                #[cfg(target_os = "macos")]
-                if let Err(err) = self.sync_displays(event_loop) {
-                    self.retry_displays_after = Some(Instant::now() + Duration::from_secs(5));
-                    warn!(%err, "{}", tr!(
-                        "无法更新桌面屏幕布局",
-                        "ディスプレイの配置を更新できませんでした",
-                        "Could not update display layout"
-                    ));
-                }
-                self.poll_platform_input();
-                let cmds = self
-                    .tray
-                    .as_mut()
-                    .map(|t| t.poll_commands(&self.config, &mut self.config_path, &mut self.world))
-                    .unwrap_or_default();
-                for cmd in cmds {
-                    match cmd {
-                        TrayCommand::ToggleCat => {
-                            self.world.show_cat = !self.world.show_cat;
-                            if let Some(tray) = &mut self.tray {
-                                tray.set_visible(self.world.show_cat);
-                            }
-                        }
-                        TrayCommand::Preview(input) => self.world.push_input(input),
-                        TrayCommand::SetLanguage(language) => {
-                            self.config.set_language(language, &mut self.config_path);
-                            if let Some(tray) = &mut self.tray {
-                                tray.set_active_language(language, self.world.params.cat_scale);
-                                tray.sync_skin(&self.config);
-                            }
-                        }
-                        TrayCommand::SetScale(scale) => {
-                            let active = self.config.set_scale(scale, &mut self.config_path);
-                            self.world.set_scale(active);
-                            if let Some(tray) = self.tray.as_ref() {
-                                tray.set_active_scale(active);
-                            }
-                        }
-                        TrayCommand::SetDotMode(mode) => {
-                            self.world.dot_mode = mode;
-                            if let Some(tray) = self.tray.as_ref() {
-                                tray.set_active_dot_mode(mode);
-                            }
-                            info!(
-                                ?mode,
-                                "{}",
-                                tr!(
-                                    "切换定位圆点模式",
-                                    "カーソルマーカーの表示方法を変更しました",
-                                    "Changed the cursor marker mode"
-                                )
-                            );
-                        }
-                        TrayCommand::SetCoat(coat) => {
-                            let skin =
-                                activate_skin(&mut self.world, coat, SkinSource::ProceduralVector);
-                            if let Some(renderer) = self.renderer.as_mut() {
-                                renderer.reload_skin(skin);
-                            }
-                            if let Some(tray) = self.tray.as_mut() {
-                                tray.use_temporary_coat(&mut self.config, coat);
-                            }
-                            info!(
-                                coat = coat.id(),
-                                "{}",
-                                tr!(
-                                    "切换猫咪皮肤",
-                                    "猫の種類を変更しました",
-                                    "Changed the cat’s coat"
-                                )
-                            );
-                        }
-                        TrayCommand::ReloadConfig => self.reload_config(),
-                        TrayCommand::Quit => {
-                            event_loop.exit();
-                            return;
-                        }
-                    }
-                }
-
-                let now = Instant::now();
-                let dt = (now - self.last_tick).as_secs_f32();
-                self.last_tick = now;
-                self.world.step(dt);
-
-                let snap = self.world.snapshot();
-                if let Some(renderer) = self.renderer.as_mut() {
-                    match renderer.render(&snap, &self.dot_style, self.world.params.cat_scale) {
-                        Ok(()) => {}
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            renderer.reconfigure_surface();
-                        }
-                        Err(wgpu::SurfaceError::Timeout) => {}
-                        Err(err) => {
-                            warn!(%err, "{}", tr!(
-                                "渲染帧异常",
-                                "フレームを描画できませんでした",
-                                "Could not render the frame",
-                            ))
-                        }
-                    }
-                }
-            }
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let fps = self.config.display.fps_limit.clamp(15, 240) as f64;
-        let interval = Duration::from_secs_f64(1.0 / fps);
+        let interval = self.interval;
         let mut next = self.last_tick + interval;
         let now = Instant::now();
         if now >= next
             && let Some(win) = self.window.as_ref()
         {
+            #[cfg(target_os = "macos")]
             win.request_redraw();
-            next = now + interval;
+            #[cfg(windows)]
+            if win.is_visible() == Some(false) {
+                // The pointer can start on any display. A hidden primary
+                // cannot be relied upon to receive WM_PAINT.
+                self.redraw(event_loop);
+            } else {
+                win.request_redraw();
+            }
+            next = now + self.interval;
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }

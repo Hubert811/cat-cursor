@@ -2,6 +2,7 @@
 //! depth and distance to the silhouette. This lets paws pass in front of the
 //! face and the tail wrap around the body without switching draw order.
 use super::*;
+pub(crate) mod gpu;
 mod maine;
 use glam::{Mat2, Vec3Swizzles};
 
@@ -35,23 +36,79 @@ const EMPTY: Pixel = Pixel {
     shadow: 0.,
 };
 
+#[derive(Clone, Copy)]
+struct Ellipsoid {
+    inv: Mat2,
+    c: Vec2,
+    extent: Vec2,
+    slope: Vec2,
+    depth: f32,
+    chord: f32,
+    part: Part,
+    along: f32,
+}
+
+impl Ellipsoid {
+    #[inline]
+    fn sample(&self, d: Vec2, longhair: bool, pixel: &mut Pixel) {
+        let Self {
+            inv,
+            extent,
+            slope,
+            depth,
+            chord,
+            part,
+            along,
+            ..
+        } = *self;
+        let grad = inv * d;
+        let norm = grad.dot(d);
+        let edge = if norm < 1e-5 {
+            extent.min_element() / PIXELS - 6.6
+        } else {
+            (1. - norm.sqrt()) * (norm / grad.length_squared()).sqrt()
+        };
+        let first_hit = longhair && pixel.edge < 0. && edge >= 0.;
+        pixel.edge = pixel.edge.max(edge);
+        // Transparent padding around tiny locks can otherwise take
+        // the depth of a visible surface behind them.
+        if edge < -2. || (longhair && pixel.edge >= 0. && edge < 0.) {
+            return;
+        }
+        let near = depth + slope.dot(d) + chord * (1. - norm).max(0.).sqrt();
+        if first_hit || near > pixel.depth {
+            pixel.depth = near;
+            pixel.part = part;
+            pixel.along = along;
+        }
+    }
+}
+
 pub(super) struct Surface {
     field: Vec<Pixel>,
     longhair: bool,
+    // When compute owns the full depth field, only decal samples need CPU depth.
+    tiles: Option<gpu::Tiles>,
 }
 
 impl Surface {
     pub(super) fn visible(&self, at: Vec3, on_head: bool) -> bool {
         let point = screen(at);
         let index = point.y as usize * SIDE + point.x as usize;
-        self.field
-            .get(index)
-            .is_some_and(|px| (on_head && px.part == Part::Head) || px.depth < project(at).z + 0.5)
+        if index >= SIDE * SIDE {
+            return false;
+        }
+        let px = match &self.tiles {
+            Some(tiles) => tiles.sample(index, self.longhair),
+            None => self.field[index],
+        };
+        (on_head && px.part == Part::Head) || px.depth < project(at).z + 0.5
     }
     pub(super) fn new() -> Self {
         Self {
-            field: vec![EMPTY; SIDE * SIDE],
+            field: Vec::new(),
             longhair: false,
+            tiles: None,
         }
     }
 
@@ -78,32 +135,26 @@ impl Surface {
         let c = screen(center) - Vec2::splat(0.5);
         let extent = (vec2(x.length(), y.length()) + OUTLINE + 3.5) * PIXELS;
         let depth = project(center).z;
+        let shape = Ellipsoid {
+            inv,
+            c,
+            extent,
+            slope,
+            depth,
+            chord,
+            part,
+            along,
+        };
+        if let Some(tiles) = &mut self.tiles {
+            tiles.ellipsoid(shape);
+            return;
+        }
         let start = Self::span(c.x, extent.x);
         for j in Self::span(c.y, extent.y) {
             let dy = (j as f32 - c.y) / PIXELS;
             for i in start.clone() {
                 let d = vec2((i as f32 - c.x) / PIXELS, dy);
-                let grad = inv * d;
-                let norm = grad.dot(d);
-                let edge = if norm < 1e-5 {
-                    extent.min_element() / PIXELS - 6.6
-                } else {
-                    (1. - norm.sqrt()) * (norm / grad.length_squared()).sqrt()
-                };
-                let pixel = &mut self.field[j * SIDE + i];
-                let first_hit = self.longhair && pixel.edge < 0. && edge >= 0.;
-                pixel.edge = pixel.edge.max(edge);
-                // Transparent padding around tiny locks can otherwise take
-                // the depth of a visible surface behind them.
-                if edge < -2. || (self.longhair && pixel.edge >= 0. && edge < 0.) {
-                    continue;
-                }
-                let near = depth + slope.dot(d) + chord * (1. - norm).max(0.).sqrt();
-                if first_hit || near > pixel.depth {
-                    pixel.depth = near;
-                    pixel.part = part;
-                    pixel.along = along;
-                }
+                shape.sample(d, self.longhair, &mut self.field[j * SIDE + i]);
             }
         }
     }
@@ -115,6 +166,10 @@ impl Surface {
         let c = screen(vec3(at.x, 0., at.y));
         let fade = 3. + p.y.max(0.) * 0.12;
         let r = radius * scale;
+        if let Some(tiles) = &mut self.tiles {
+            tiles.shadow(c, r, fade, pose.shadow.alpha);
+            return;
+        }
         let extent = (r + fade) * PIXELS;
         let start = Self::span(c.x, extent);
         for j in Self::span(c.y, extent * ELEV_SIN) {
@@ -283,7 +338,9 @@ impl Surface {
     }
 
     pub(super) fn draw(&mut self, out: &mut Pixmap, b: &Skeleton, p: &Pose, coat: CatCoat) {
-        self.field.fill(EMPTY);
+        // Allocate the large software depth field only on the first CPU draw.
+        self.field.clear();
+        self.field.resize(SIDE * SIDE, EMPTY);
         let ink = Fur::new(b, coat, p);
         self.longhair = ink.longhair.is_some();
         self.shapes(&ink);

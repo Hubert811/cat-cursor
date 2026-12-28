@@ -29,6 +29,46 @@ pub(super) fn present_then_show(
     Ok(())
 }
 
+// Some layered-window compositors show a black rectangle until the
+// first non-empty bitmap. Keep each HWND hidden until that frame and
+// submit a single transparent bitmap when the last pixel leaves it.
+#[derive(Default)]
+pub(super) struct LayerState {
+    shown: bool,
+    occupied: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayerUpdate {
+    Skip,
+    Reveal,
+    Draw,
+    Clear,
+}
+
+impl LayerState {
+    pub(super) fn next(&self, pixels: &[u8]) -> LayerUpdate {
+        // BGRA is premultiplied, so fully transparent pixels are all zero.
+        let (blocks, tail) = pixels.as_chunks::<64>();
+        if blocks.iter().any(|b| *b != [0; 64]) || tail.iter().any(|&b| b != 0) {
+            if self.shown {
+                LayerUpdate::Draw
+            } else {
+                LayerUpdate::Reveal
+            }
+        } else if self.occupied {
+            LayerUpdate::Clear
+        } else {
+            LayerUpdate::Skip
+        }
+    }
+
+    pub(super) fn submitted(&mut self, update: LayerUpdate) {
+        self.shown |= update == LayerUpdate::Reveal;
+        self.occupied = matches!(update, LayerUpdate::Draw | LayerUpdate::Reveal);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +126,29 @@ mod tests {
             assert_eq!(result, Err(error));
             assert_eq!(count, attempts);
         }
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    #[test]
+    fn blank_layers_wait_for_content_then_clear_exactly_once() {
+        let mut layer = LayerState::default();
+        let mut bytes = vec![0u8; 132];
+        assert_eq!(layer.next(&bytes), LayerUpdate::Skip);
+        bytes[131] = 1;
+        // Planning an update must not mark an unsubmitted frame as visible.
+        assert_eq!(layer.next(&bytes), LayerUpdate::Reveal);
+        assert_eq!(layer.next(&bytes), LayerUpdate::Reveal);
+        layer.submitted(LayerUpdate::Reveal);
+        assert_eq!(layer.next(&bytes), LayerUpdate::Draw);
+        bytes.fill(0);
+        assert_eq!(layer.next(&bytes), LayerUpdate::Clear);
+        layer.submitted(LayerUpdate::Clear);
+        assert_eq!(layer.next(&bytes), LayerUpdate::Skip);
+        bytes[3] = 255;
+        assert_eq!(layer.next(&bytes), LayerUpdate::Draw);
     }
 }

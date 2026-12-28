@@ -14,6 +14,7 @@ mod contacts;
 mod effects;
 mod surface;
 use surface::Surface;
+pub(crate) use surface::gpu::GpuRig;
 
 pub const RIG_LOGICAL_SIZE: f32 = 224.0;
 pub const RIG_TEX_SIZE: u32 = (RIG_LOGICAL_SIZE * 2.) as u32;
@@ -54,7 +55,7 @@ fn rotation(yaw: f32, pitch: f32, roll: f32) -> Mat3 {
     Mat3::from_rotation_y(yaw) * Mat3::from_rotation_x(pitch) * Mat3::from_rotation_z(roll)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Animator {
     contacts: contacts::Contacts,
     last: Option<(CatAction, f32, Pose)>,
@@ -419,3 +420,6 @@ impl ProceduralCatRig {
         Frame::Rig { first, end }
     }
 }
+
+#[cfg(test)]
+mod gpu_tests;

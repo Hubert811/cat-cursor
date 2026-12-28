@@ -3,7 +3,7 @@
 use crate::footprints::Trail;
 use crate::rig::ProceduralCatRig;
 use crate::safe_area::{Frame, SafeArea};
-use crate::{CelRig, DotStyle, SkinSource};
+use crate::{CelRig, DisplayView, DotStyle, SkinSource};
 use cat_core::{DotMode, RenderState, SpriteSheetMeta};
 use tiny_skia::{
     FillRule, FilterQuality, IntSize, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, Rect,
@@ -18,6 +18,16 @@ pub struct SoftwareRenderer {
     atlas: Option<(Pixmap, SpriteSheetMeta)>,
     trail: Trail,
     trail_sheet: Option<Pixmap>,
+}
+
+/// A single desktop-space pose shared by every layered window this tick.
+struct Sprite<'a> {
+    image: tiny_skia::PixmapRef<'a>,
+    center: [f32; 2],
+    size: [f32; 2],
+    uv: [f32; 4],
+    quality: FilterQuality,
+    tracks: Option<(&'a Trail, &'a mut Option<Pixmap>)>,
 }
 
 impl SoftwareRenderer {
@@ -65,78 +75,109 @@ impl SoftwareRenderer {
         dot_style: &DotStyle,
         cat_scale: f32,
     ) {
-        pixels.fill(0);
-        if !state.has_cursor || !state.show_cat {
-            self.trail = Trail::default();
-        }
-        if !state.has_cursor {
-            return;
-        }
-        let Some(mut dst) = PixmapMut::from_bytes(pixels, width, height) else {
+        let view = DisplayView {
+            origin: [0.; 2],
+            pixels: (width, height),
+            scale: scale_factor.max(0.5),
+        };
+        self.render_desktop([(view, pixels)], state, dot_style, cat_scale);
+    }
+
+    pub fn set_work_areas(&mut self, regions: &[[f32; 4]]) {
+        self.safe_area.set_regions(regions);
+    }
+
+    /// After setting the shared work areas, clip the same sprite, footsteps
+    /// and input effects into each display's independent top-down bitmap.
+    pub fn render_desktop<'a>(
+        &mut self,
+        outputs: impl IntoIterator<Item = (DisplayView, &'a mut [u8])>,
+        state: &RenderState,
+        dot_style: &DotStyle,
+        cat_scale: f32,
+    ) {
+        let mut outputs = outputs.into_iter().peekable();
+        let Some((primary, _)) = outputs.peek() else {
             return;
         };
-        let dpi = scale_factor.max(0.5);
-        let viewport = (width as f32 / dpi, height as f32 / dpi);
+        // Single-output fallback. With work areas set, placement uses their union.
+        let viewport = (
+            primary.pixels.0 as f32 / primary.scale,
+            primary.pixels.1 as f32 / primary.scale,
+        );
         let scale = if cat_scale.is_finite() {
             cat_scale.clamp(0.35, 3.)
         } else {
             1.
         };
 
-        if state.show_cat {
-            for &((x, y), progress, size) in state.ripples.iter().rev().flatten() {
-                let fade = 1. - progress;
-                let radius =
-                    (42. - 34. * fade.powi(3)) * size * scale * cat_core::MODEL_SCALE * dpi;
-                let radii = (radius, radius * cat_core::ELEV_SIN);
-                let center = (x * dpi, y * dpi);
-                oval(&mut dst, center, radii, [0., 0., 0., 0.07], fade, 0.);
-                oval(
-                    &mut dst,
-                    center,
-                    radii,
-                    [0.965, 0.965, 0.953, 1.],
-                    fade,
-                    (0.5 + 2.5 * fade) * dpi,
-                );
+        let mut sprite = if state.has_cursor && state.show_cat {
+            Some(self.prepare(viewport, state, scale))
+        } else {
+            self.trail = Trail::default();
+            None
+        };
+        for (view, pixels) in outputs {
+            pixels.fill(0);
+            if !state.has_cursor {
+                continue;
             }
-            self.draw_cat(&mut dst, viewport, state, scale, dpi);
-        }
-        if state.show_dot && state.dot_alpha > 0.005 {
-            let center = (state.cursor_pos.0 * dpi, state.cursor_pos.1 * dpi);
-            let r = dot_style.radius.max(1.) * dpi;
-            let mut circle = |radius, color, stroke| {
-                oval(
-                    &mut dst,
-                    center,
-                    (radius, radius),
-                    color,
-                    state.dot_alpha,
-                    stroke,
-                );
+            let Some(mut dst) = PixmapMut::from_bytes(pixels, view.pixels.0, view.pixels.1) else {
+                continue;
             };
-            if state.dot_mode == DotMode::Smart {
-                for (factor, alpha) in [(1.875, 0.1), (1.5, 0.18), (1.125, 0.32)] {
-                    circle(r * factor, [0.24, 0.24, 0.23, alpha], 0.);
+            let [ox, oy] = view.origin;
+            let dpi = view.scale;
+            if let Some(sprite) = &mut sprite {
+                for &((x, y), progress, size) in state.ripples.iter().rev().flatten() {
+                    let fade = 1. - progress;
+                    let radius =
+                        (42. - 34. * fade.powi(3)) * size * scale * cat_core::MODEL_SCALE * dpi;
+                    let radii = (radius, radius * cat_core::ELEV_SIN);
+                    let center = ((x - ox) * dpi, (y - oy) * dpi);
+                    oval(&mut dst, center, radii, [0., 0., 0., 0.07], fade, 0.);
+                    oval(
+                        &mut dst,
+                        center,
+                        radii,
+                        [0.965, 0.965, 0.953, 1.],
+                        fade,
+                        (0.5 + 2.5 * fade) * dpi,
+                    );
                 }
-            } else {
-                circle(r, dot_style.fill_rgba, 0.);
-                let stroke = dot_style.stroke_width * dpi;
-                if stroke > 0. {
-                    circle(r + stroke * 0.5, dot_style.stroke_rgba, stroke);
+                sprite.draw(&mut dst, view);
+            }
+            if state.show_dot && state.dot_alpha > 0.005 {
+                let center = (
+                    (state.cursor_pos.0 - ox) * dpi,
+                    (state.cursor_pos.1 - oy) * dpi,
+                );
+                let r = dot_style.radius.max(1.) * dpi;
+                let mut circle = |radius, color, stroke| {
+                    oval(
+                        &mut dst,
+                        center,
+                        (radius, radius),
+                        color,
+                        state.dot_alpha,
+                        stroke,
+                    );
+                };
+                if state.dot_mode == DotMode::Smart {
+                    for (factor, alpha) in [(1.875, 0.1), (1.5, 0.18), (1.125, 0.32)] {
+                        circle(r * factor, [0.24, 0.24, 0.23, alpha], 0.);
+                    }
+                } else {
+                    circle(r, dot_style.fill_rgba, 0.);
+                    let stroke = dot_style.stroke_width * dpi;
+                    if stroke > 0. {
+                        circle(r + stroke * 0.5, dot_style.stroke_rgba, stroke);
+                    }
                 }
             }
         }
     }
 
-    fn draw_cat(
-        &mut self,
-        dst: &mut PixmapMut<'_>,
-        viewport: (f32, f32),
-        state: &RenderState,
-        scale: f32,
-        dpi: f32,
-    ) {
+    fn prepare(&mut self, viewport: (f32, f32), state: &RenderState, scale: f32) -> Sprite<'_> {
         let (image, frame, uv, quality, tracks) = if let Some((image, meta)) = &self.atlas {
             let mut uv = meta.resolve_state(state);
             if uv.flip_x {
@@ -172,16 +213,36 @@ impl SoftwareRenderer {
                 None,
             )
         };
-        let ([x, y], [w, h]) = self.safe_area.place(viewport, state, scale, frame);
-        if let Some(cel) = tracks {
-            self.trail.update(state, [x, y], [w, h], |left, phase| {
+        let (center, size) = self.safe_area.place(viewport, state, scale, frame);
+        let tracks = tracks.map(|cel| {
+            self.trail.update(state, center, size, |left, phase| {
                 cel.foot_contact(left, phase, state)
             });
-            self.trail.draw_bgra(dst, dpi, &mut self.trail_sheet);
+            (&self.trail, &mut self.trail_sheet)
+        });
+        Sprite {
+            image,
+            center,
+            size,
+            uv,
+            quality,
+            tracks,
         }
-        let left = (x - w * 0.5) * dpi;
-        let top = (y - h * 0.5) * dpi;
-        let [u0, v0, u1, v1] = uv;
+    }
+}
+
+impl Sprite<'_> {
+    fn draw(&mut self, dst: &mut PixmapMut<'_>, view: DisplayView) {
+        let dpi = view.scale;
+        if let Some((trail, sheet)) = &mut self.tracks {
+            trail.draw_bgra(dst, dpi, view.origin, sheet);
+        }
+        let [x, y] = self.center;
+        let [w, h] = self.size;
+        let left = (x - view.origin[0] - w * 0.5) * dpi;
+        let top = (y - view.origin[1] - h * 0.5) * dpi;
+        let [u0, v0, u1, v1] = self.uv;
+        let image = self.image;
         if let Some(dest) = Rect::from_xywh(left, top, w * dpi, h * dpi)
             && u0 != u1
             && v0 != v1
@@ -198,7 +259,7 @@ impl SoftwareRenderer {
                 top - v0 * dv,
             );
             let paint = Paint {
-                shader: Pattern::new(image, SpreadMode::Pad, quality, 1., transform),
+                shader: Pattern::new(image, SpreadMode::Pad, self.quality, 1., transform),
                 anti_alias: false,
                 ..Default::default()
             };
@@ -425,3 +486,9 @@ mod tests {
         assert_eq!(bytes[(100 * 480 + 100) * 4 + 3], 0);
     }
 }
+
+#[cfg(test)]
+mod clearance;
+
+#[cfg(test)]
+mod desktop;

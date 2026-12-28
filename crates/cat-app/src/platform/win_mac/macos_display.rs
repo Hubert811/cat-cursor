@@ -133,29 +133,15 @@ impl Layout {
             };
             areas.push(area);
         }
-        for (i, &a) in self.displays.iter().enumerate() {
-            for (j, &b) in self.displays.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                let [ax, ay, aw, ah] = areas[i];
-                let [bx, by, bw, bh] = areas[j];
-                if a.frame.max().x == b.frame.origin.x {
-                    let top = ay.max(by);
-                    let bottom = (ay + ah).min(by + bh);
-                    if top < bottom {
-                        areas.push([ax, top, bx + bw - ax, bottom - top]);
-                    }
-                } else if a.frame.origin.y == b.frame.max().y {
-                    let left = ax.max(bx);
-                    let right = (ax + aw).min(bx + bw);
-                    if left < right {
-                        areas.push([left, ay, right - left, by + bh - ay]);
-                    }
-                }
-            }
-        }
-        areas
+        super::connect_work_areas(areas, |i| {
+            let d = self.displays[i];
+            [
+                d.frame.origin.x,
+                f64::from(d.top),
+                d.frame.max().x,
+                f64::from(d.top) + d.frame.size.height,
+            ]
+        })
     }
 }
 

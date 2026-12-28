@@ -5,6 +5,7 @@ pub mod hyprland;
 pub mod win_mac;
 
 mod mouse;
+mod pacing;
 
 use std::path::PathBuf;
 

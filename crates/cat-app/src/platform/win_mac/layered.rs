@@ -16,7 +16,6 @@ use winit::window::Window;
 
 pub(super) struct LayeredWindow {
     hwnd: HWND,
-    size: (u32, u32),
     dc: HDC,
     bitmap: HBITMAP,
     bits: *mut u8,
@@ -87,7 +86,6 @@ impl LayeredWindow {
             unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
         let layer = Self {
             hwnd,
-            size: (width, height),
             dc,
             bitmap,
             bits: bits.cast(),
@@ -104,16 +102,9 @@ impl LayeredWindow {
         Ok(layer)
     }
 
-    pub(super) fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
-        if self.size != (width, height) {
-            *self = Self::allocate(self.hwnd, width, height)?;
-        }
-        Ok(())
-    }
-
     /// Top-down premultiplied BGRA. The DIB stays selected until drop.
     pub(super) fn pixels(&mut self) -> &mut [u8] {
-        // Exclusive access prevents presentation, resize and drop during drawing.
+        // Exclusive access prevents presentation and drop during drawing.
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) }
     }
 
@@ -163,7 +154,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gdi_reads_the_top_row_and_resize_starts_transparent() {
+    fn gdi_reads_the_top_row_and_replacement_starts_transparent() {
         use windows_sys::Win32::Graphics::Gdi::GetPixel;
 
         // No window is needed to exercise the in-memory DC.
@@ -171,9 +162,9 @@ mod tests {
         layer.pixels()[..4].copy_from_slice(&[0, 0, 255, 255]);
         assert_eq!(unsafe { GetPixel(layer.dc, 0, 0) }, 0x0000ff);
         assert_eq!(unsafe { GetPixel(layer.dc, 0, 1) }, 0);
-        assert!(layer.resize(u32::MAX, 1).is_err());
+        assert!(LayeredWindow::allocate(null_mut(), u32::MAX, 1).is_err());
         assert_eq!(&layer.pixels()[..4], &[0, 0, 255, 255]);
-        layer.resize(2, 1).unwrap();
+        let mut layer = LayeredWindow::allocate(null_mut(), 2, 1).unwrap();
         assert_eq!(layer.pixels(), &[0; 8]);
     }
 

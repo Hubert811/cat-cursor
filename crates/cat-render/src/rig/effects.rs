@@ -21,6 +21,8 @@ const LIP: Rgb = [107, 81, 76];
 
 struct Brush<'a> {
     pm: &'a mut Pixmap,
+    rear: Option<&'a mut Pixmap>,
+    bounds: [Vec2; 2],
     alpha: f32,
     behind: bool,
 }
@@ -51,8 +53,17 @@ impl Brush<'_> {
         if self.behind {
             paint.blend_mode = BlendMode::DestinationOver;
         }
+        let pm = if self.behind {
+            self.rear.as_deref_mut().unwrap_or(self.pm)
+        } else {
+            &mut *self.pm
+        };
+        let bounds = path.bounds();
+        let pad = width * PIXELS * 0.5 + 1.;
+        self.bounds[0] = self.bounds[0].min(vec2(bounds.left(), bounds.top()) - pad);
+        self.bounds[1] = self.bounds[1].max(vec2(bounds.right(), bounds.bottom()) + pad);
         if width == 0. {
-            self.pm.fill_path(
+            pm.fill_path(
                 &path,
                 &paint,
                 FillRule::Winding,
@@ -66,8 +77,7 @@ impl Brush<'_> {
                 line_join: LineJoin::Round,
                 ..Default::default()
             };
-            self.pm
-                .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
     }
 
@@ -587,8 +597,21 @@ fn bubble(brush: &mut Brush, head: Vec2, p: &Pose, locale: Locale) {
 }
 
 pub(super) fn draw(pm: &mut Pixmap, layer: &Surface, b: &Skeleton, p: &Pose, coat: CatCoat) {
+    draw_layers(pm, None, layer, b, p, coat);
+}
+
+pub(super) fn draw_layers(
+    pm: &mut Pixmap,
+    rear: Option<&mut Pixmap>,
+    layer: &Surface,
+    b: &Skeleton,
+    p: &Pose,
+    coat: CatCoat,
+) -> [Vec2; 2] {
     let mut brush = Brush {
         pm,
+        rear,
+        bounds: [Vec2::splat(RIG_TEX_SIZE as f32), Vec2::ZERO],
         alpha: 1.,
         behind: false,
     };
@@ -688,6 +711,7 @@ pub(super) fn draw(pm: &mut Pixmap, layer: &Surface, b: &Skeleton, p: &Pose, coa
             brush.sticker(&[screen(from), screen(to)], INK, 2.);
         }
     }
+    brush.bounds
 }
 
 #[cfg(test)]
@@ -705,6 +729,8 @@ mod tests {
             let mut pm = Pixmap::new(264, 208).unwrap();
             let mut brush = Brush {
                 pm: &mut pm,
+                rear: None,
+                bounds: [Vec2::ZERO; 2],
                 alpha: 1.,
                 behind: false,
             };
@@ -780,6 +806,8 @@ mod tests {
             rig.output.fill(Color::TRANSPARENT);
             let mut brush = Brush {
                 pm: &mut rig.output,
+                rear: None,
+                bounds: [Vec2::ZERO; 2],
                 alpha: 1.,
                 behind: false,
             };

@@ -1,9 +1,9 @@
 mod cel;
 pub use cel::{CelModel, CelRig};
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos", test))]
 mod desktop;
 mod footprints;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos", test))]
 pub use desktop::DisplayView;
 mod model;
 mod pose;
@@ -172,7 +172,7 @@ pub enum SkinSource {
 }
 
 enum RenderSkin {
-    Builtin,
+    Builtin(Option<Box<rig::GpuRig>>),
     Atlas(SpriteSheetMeta),
     Cel(Box<CelRig>),
 }
@@ -215,7 +215,7 @@ struct DotUniform {
 /// 100% 跨平台 wgpu 透明叠加渲染器（实时 3D 骨骼矢量贴纸猫 + 智能/高对比度 SDF 定位圆点 + 点击涟漪）
 pub struct CatRenderer<'window> {
     surface: wgpu::Surface<'window>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos", test))]
     desktop: desktop::Desktop<'window>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -273,11 +273,33 @@ fn surface_options(
     Some((format, alpha, present))
 }
 
+fn overlay_limits(
+    limits: wgpu::Limits,
+    kind: wgpu::DeviceType,
+    flags: wgpu::DownlevelFlags,
+    force_cpu: bool,
+) -> wgpu::Limits {
+    let compute = wgpu::Limits::downlevel_defaults().using_resolution(limits.clone());
+    if !force_cpu
+        && matches!(
+            kind,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
+        )
+        && flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        && compute.check_limits(&limits)
+    {
+        compute
+    } else {
+        wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits)
+    }
+}
+
 fn transparent_device(
     instance: &wgpu::Instance,
     surface: &wgpu::Surface<'_>,
     width_px: u32,
     height_px: u32,
+    force_cpu: bool,
 ) -> Result<
     (
         wgpu::Adapter,
@@ -309,16 +331,29 @@ fn transparent_device(
         if width_px.max(height_px) > limits.max_texture_dimension_2d {
             continue;
         }
+        let required_limits = overlay_limits(
+            limits,
+            info.device_type,
+            adapter.get_downlevel_capabilities().flags,
+            force_cpu,
+        );
+        let compute = required_limits.max_storage_buffers_per_shader_stage > 0;
         let request = adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("cat-cursor-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits),
+                required_limits,
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
         );
         match pollster::block_on(request) {
+            // A device request consumes its adapter. Re-enumerate once at the
+            // original overlay limits if the driver rejects compute.
+            Err(err) if compute => {
+                warn!(gpu = %info.name, %err, "Retrying with CPU cat rasterization");
+                return transparent_device(instance, surface, width_px, height_px, true);
+            }
             Ok((device, queue)) => {
                 let config = wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -372,8 +407,9 @@ impl<'window> CatRenderer<'window> {
         scale_factor: f32,
         load_skin: impl FnOnce() -> SkinSource,
     ) -> Result<Self, String> {
+        let force_cpu = std::env::var_os("CAT_CURSOR_FORCE_CPU").is_some_and(|v| v == "1");
         let (_adapter, device, queue, config) =
-            transparent_device(instance, &surface, width_px, height_px)?;
+            transparent_device(instance, &surface, width_px, height_px, force_cpu)?;
         let format = config.format;
         let alpha_mode = config.alpha_mode;
         let premultiplied = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
@@ -609,7 +645,7 @@ impl<'window> CatRenderer<'window> {
 
         let renderer = Self {
             surface,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos", test))]
             desktop: desktop::Desktop::new(instance.clone(), _adapter),
             device,
             queue,
@@ -721,7 +757,7 @@ impl<'window> CatRenderer<'window> {
         dot_style: &DotStyle,
         cat_scale: f32,
     ) -> Result<(), wgpu::SurfaceError> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos", test)))]
         let frame = self.surface.get_current_texture()?;
         let scale = if cat_scale.is_finite() {
             cat_scale.clamp(0.35, 3.0)
@@ -740,14 +776,27 @@ impl<'window> CatRenderer<'window> {
                     height: meta.frame_height,
                 }
             } else {
-                let (rgba, bounds) = if let RenderSkin::Cel(cel) = &mut self.skin {
-                    cel.render(state, false)
-                } else {
-                    self.rig.render_scaled(state, scale)
-                };
-                write_sprite(&self.queue, &self.sprite_texture, rgba);
                 sprite_u.uv_rect = [0.0, 0.0, 1.0, 1.0];
-                bounds
+                let computed = match &mut self.skin {
+                    RenderSkin::Builtin(Some(gpu)) => gpu.render(
+                        &self.device,
+                        &self.queue,
+                        &self.sprite_texture,
+                        &mut self.rig,
+                        state,
+                        scale,
+                    ),
+                    _ => None,
+                };
+                computed.unwrap_or_else(|| {
+                    let (rgba, bounds) = if let RenderSkin::Cel(cel) = &mut self.skin {
+                        cel.render(state, false)
+                    } else {
+                        self.rig.render_scaled(state, scale)
+                    };
+                    write_sprite(&self.queue, &self.sprite_texture, rgba);
+                    bounds
+                })
             };
             (sprite_u.center_logical, sprite_u.size_logical) =
                 self.safe_area
@@ -817,20 +866,13 @@ impl<'window> CatRenderer<'window> {
                 .write_buffer(buf, 0, bytemuck::bytes_of(&ripple_u));
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos", test))]
         return self.present_desktop(state, &sprite_u, &dot_u, scale);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos", test)))]
         {
             self.present(frame, Some(state));
             Ok(())
         }
-    }
-
-    /// Prime the swap chain while the Windows overlay is still hidden.
-    #[cfg(target_os = "windows")]
-    pub fn present_transparent_frame(&self) -> Result<(), wgpu::SurfaceError> {
-        self.present(self.surface.get_current_texture()?, None);
-        Ok(())
     }
 
     fn present(&self, frame: wgpu::SurfaceTexture, state: Option<&RenderState>) {
@@ -994,7 +1036,19 @@ fn create_skin_resources(
         )
     };
     let ((texture, group), active) = match skin {
-        SkinSource::ProceduralVector => (rig(), RenderSkin::Builtin),
+        SkinSource::ProceduralVector => {
+            let gpu = rig::GpuRig::new(device).map(Box::new);
+            info!(
+                compute = gpu.is_some(),
+                "{}",
+                tr!(
+                    "初始化内置猫咪渲染器",
+                    "内蔵猫レンダラーを初期化しました",
+                    "Initialized built-in cat renderer"
+                )
+            );
+            (rig(), RenderSkin::Builtin(gpu))
+        }
         SkinSource::Cel(model) => (rig(), RenderSkin::Cel(Box::new(CelRig::new(*model)))),
         SkinSource::ExternalSprite(atlas) => {
             let sprite = sprite_texture(
@@ -1026,6 +1080,35 @@ mod tests {
         }
     }
     use cat_core::{CatCoat, CatWorld, GlobalInput, PhysicsParams};
+
+    #[test]
+    fn compute_is_optional_on_downlevel_or_software_adapters() {
+        use wgpu::{DeviceType::*, DownlevelFlags as Flags, Limits};
+        let limits = |kind, flags, forced| overlay_limits(Limits::default(), kind, flags, forced);
+        let compute = Flags::COMPUTE_SHADERS;
+        for l in [
+            limits(Cpu, compute, false),
+            limits(DiscreteGpu, Flags::empty(), false),
+            limits(IntegratedGpu, compute, true),
+            overlay_limits(
+                Limits::downlevel_webgl2_defaults(),
+                IntegratedGpu,
+                compute,
+                false,
+            ),
+        ] {
+            assert_eq!(l.max_storage_buffers_per_shader_stage, 0);
+        }
+        for kind in [IntegratedGpu, DiscreteGpu] {
+            let l = limits(kind, compute, false);
+            assert!(l.max_storage_buffers_per_shader_stage >= 4);
+            assert!(l.max_compute_invocations_per_workgroup >= 64);
+            assert_eq!(
+                l.max_texture_dimension_2d,
+                Limits::default().max_texture_dimension_2d
+            );
+        }
+    }
 
     fn caps(modes: Vec<wgpu::CompositeAlphaMode>) -> wgpu::SurfaceCapabilities {
         wgpu::SurfaceCapabilities {

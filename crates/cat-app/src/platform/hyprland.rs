@@ -697,6 +697,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
     let mut tray =
         TrayController::try_new(world.coat, world.dot_mode, world.params.cat_scale, &config);
     let mut last_tick = Instant::now();
+    let mut pacing = super::pacing::FramePacer::default();
     let mut last_size = (phys_w, phys_h, app.scale_factor);
 
     info!(
@@ -842,8 +843,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
             }
         }
 
-        let target_frame =
-            Duration::from_secs_f64(1.0 / config.display.fps_limit.clamp(15, 240) as f64);
+        let target_frame = pacing.interval(&config.display, &snap, now);
         if let Some(remain) = target_frame.checked_sub(frame_start.elapsed()) {
             std::thread::sleep(remain);
         }

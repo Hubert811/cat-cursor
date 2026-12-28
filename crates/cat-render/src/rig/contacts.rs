@@ -3,17 +3,19 @@ use glam::{Vec2, vec2};
 
 use crate::model::Pose;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Contacts {
     feet: [Option<Contact>; 4],
     scale: f32,
 }
 
+#[derive(Clone)]
 struct Contact {
     anchor: Vec2,
     step: Option<Step>,
 }
 
+#[derive(Clone)]
 struct Step {
     phase: f32,
     duration: f32,

@@ -9,9 +9,9 @@ use crate::rig::{GROUND_Y, RIG_LOGICAL_SIZE, RIG_TEX_SIZE};
 pub(super) struct SafeArea {
     visible: Option<(Vec2, Vec2)>,
     previous: Option<(f32, Vec2, Vec2)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos", test))]
     regions: Vec<(Vec2, Vec2)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos", test))]
     last_anchor: Option<(f32, Vec2, Vec2)>,
 }
 
@@ -31,14 +31,14 @@ pub(super) enum Frame {
 impl SafeArea {
     pub(super) fn reset_motion(&mut self) {
         self.previous = None;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos", test))]
         {
             self.last_anchor = None;
         }
     }
 
     pub(super) fn set(&mut self, x: f32, y: f32, width: f32, height: f32) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos", test))]
         self.regions.clear();
         let origin = vec2(x, y);
         let size = vec2(width, height);
@@ -60,7 +60,7 @@ impl SafeArea {
         (min + inset, max - inset)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) fn set_regions(&mut self, regions: &[[f32; 4]]) {
         self.regions = regions
             .iter()
@@ -76,7 +76,7 @@ impl SafeArea {
     /// Project once for the whole desktop, before clipping to each drawable.
     /// An L-shaped desktop has concave corners where the nearest point can
     /// jump from one edge to the other. Walk via their overlap instead.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos", test))]
     fn desktop_anchor(
         &mut self,
         state: &RenderState,
@@ -184,7 +184,7 @@ impl SafeArea {
                 (size, Vec2::ZERO, size * 0.5, size * 0.5)
             }
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos", test))]
         if !self.regions.is_empty() {
             let (anchor, fit) = self.desktop_anchor(state, scale, before, after);
             return ((anchor + offset * fit).to_array(), (size * fit).to_array());
@@ -210,7 +210,7 @@ mod tests {
         CatWorld::new(PhysicsParams::default()).snapshot()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos", test))]
     #[test]
     fn crossing_preserves_global_positions_and_only_clamps_outside_edges() {
         let mut area = SafeArea::default();
@@ -239,7 +239,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos", test))]
     #[test]
     fn a_diagonal_approach_walks_around_the_inside_corner_without_jumping() {
         let mut area = SafeArea::default();

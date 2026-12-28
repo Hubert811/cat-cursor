@@ -1,5 +1,5 @@
 //! One animation, one texture upload and one set of world-space uniforms.
-//! Each Metal drawable clips that same frame to its own part of the desktop.
+//! Each GPU surface clips that same frame to its own part of the desktop.
 use super::{CatRenderer, DotUniform, SpriteUniform};
 use cat_core::{RenderState, tr};
 
@@ -145,6 +145,23 @@ impl<'window> CatRenderer<'window> {
     /// Work areas and shared-edge corridors are expressed in desktop points.
     pub fn set_work_areas(&mut self, regions: &[[f32; 4]]) {
         self.safe_area.set_regions(regions);
+    }
+
+    /// Windows must prime every surface before showing any overlay.
+    #[cfg(windows)]
+    pub fn present_transparent_frame(&self) -> Result<(), wgpu::SurfaceError> {
+        self.present(self.surface.get_current_texture()?, None);
+        for out in &self.desktop.secondary {
+            match out.surface.get_current_texture() {
+                Ok(frame) => self.present(frame, None),
+                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    out.surface.configure(&self.device, &out.config);
+                    self.present(out.surface.get_current_texture()?, None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn present_desktop(

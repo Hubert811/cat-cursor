@@ -195,7 +195,7 @@ impl Trail {
         }))
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) fn intersects(&self, origin: [f32; 2], size: [f32; 2]) -> bool {
         let min = Vec2::from(origin);
         let max = min + Vec2::from(size);
@@ -211,6 +211,7 @@ impl Trail {
         &self,
         dst: &mut tiny_skia::PixmapMut<'_>,
         dpi: f32,
+        origin: [f32; 2],
         cache: &mut Option<Pixmap>,
     ) {
         for s in self.sprites() {
@@ -240,8 +241,8 @@ impl Trail {
                 0.,
                 0.,
                 h * dpi / height as f32,
-                (x - w * 0.5) * dpi,
-                (y - h * 0.5) * dpi,
+                (x - origin[0] - w * 0.5) * dpi,
+                (y - origin[1] - h * 0.5) * dpi,
             );
             let paint = tiny_skia::PixmapPaint {
                 opacity: s.opacity,
