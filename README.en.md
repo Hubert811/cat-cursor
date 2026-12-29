@@ -27,7 +27,9 @@ Look for the pixel cat in the menu bar. When switching from the standalone binar
 
 This guide covers the current source tree. Check the release notes for features in a particular build. The executable and configuration directory keep the name `cat-cursor`. Commands below assume it’s on your `PATH`. From the extracted folder, use `./cat-cursor` or `.\cat-cursor.exe` in PowerShell.
 
-On Windows, double-clicking CC or starting it at sign-in opens no console. For troubleshooting, quit CC from the tray, then run `.\cat-cursor.exe --debug` in PowerShell from the extracted folder. Detailed logging lasts for that run only.
+On Windows, double-clicking CC or starting it at sign-in opens no console. Only one companion runs per sign-in session. If you launch CC again, the existing companion keeps running. You can still install skins and check for updates from the command line.
+
+For troubleshooting, quit CC from the tray, then run `.\cat-cursor.exe --debug` in PowerShell from the extracted folder. Detailed logging lasts for that run only.
 
 ## Play with Shaoye
 

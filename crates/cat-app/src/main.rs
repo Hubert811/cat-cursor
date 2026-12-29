@@ -29,6 +29,37 @@ fn attach_console(debug: bool) {
     }
 }
 
+#[cfg(windows)]
+fn desktop_instance() -> std::io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError},
+            System::Threading::{CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE},
+        },
+        core::w,
+    };
+
+    // Local scopes the marker to this login session. Its existence is enough:
+    // never wait for another process or inherit its handle in a child.
+    let (handle, error) = unsafe {
+        SetLastError(0);
+        let handle = CreateMutexExW(
+            std::ptr::null(),
+            w!("Local\\wang.neko-tail.cc"),
+            0,
+            SYNCHRONIZATION_SYNCHRONIZE,
+        );
+        (handle, GetLastError())
+    };
+    if handle.is_null() {
+        return Err(std::io::Error::from_raw_os_error(error as i32));
+    }
+    // SAFETY: CreateMutexExW returned a new, valid handle even on reopening.
+    let instance = unsafe { OwnedHandle::from_raw_handle(handle) };
+    Ok((error != ERROR_ALREADY_EXISTS).then_some(instance))
+}
+
 fn main() {
     let mut config_arg = None;
     let mut help = false;
@@ -101,6 +132,31 @@ fn main() {
         print_help();
         return;
     }
+
+    // Only GUI launches share a slot. Keep it alive through the event loop.
+    #[cfg(windows)]
+    let _instance = match desktop_instance() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => {
+            tracing::info!(
+                "{}",
+                tr!(
+                    "Custom Cursor 已在运行",
+                    "Custom Cursor はすでに起動しています",
+                    "Custom Cursor is already running",
+                )
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::error!(%err, "{}", tr!(
+                "无法检查 Custom Cursor 是否已在运行",
+                "Custom Cursor の起動状態を確認できませんでした",
+                "Could not check whether Custom Cursor is already running",
+            ));
+            std::process::exit(1);
+        }
+    };
 
     if let Err(err) = platform::run(config, resolved_path) {
         tracing::error!(%err, "{}", tr!(
