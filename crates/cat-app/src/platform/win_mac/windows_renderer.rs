@@ -127,8 +127,8 @@ impl WinMacApp {
         gpu: bool,
     ) -> Result<(Vec<Arc<Window>>, WindowsRenderer), String> {
         let windows = create_windows(event_loop, layout)?;
-        let views = layout.monitors.iter().map(|&m| layout.view(m));
         let renderer = if gpu {
+            let views = layout.monitors.iter().map(|&m| layout.view(m));
             let mut renderer = create_gpu_renderer(&windows[0], || self.load_skin())?;
             renderer.set_displays(
                 layout.view(layout.monitors[0]),
@@ -139,14 +139,19 @@ impl WinMacApp {
         } else {
             let mut raster = Box::new(SoftwareRenderer::new(self.load_skin()));
             raster.set_work_areas(&layout.work_areas());
-            let layers = views
+            let layers = layout
+                .monitors
+                .iter()
                 .zip(&windows)
-                .map(|(view, win)| {
-                    let (w, h) = view.pixels;
+                .map(|(&monitor, win)| {
+                    // DisplayView origins are normalized logical coordinates.
+                    // Win32 needs the signed physical monitor origin instead.
+                    let [x, y, ..] = monitor.rect;
+                    let view = layout.view(monitor);
                     Ok::<_, String>(Layer {
                         view,
                         window: Arc::clone(win),
-                        bitmap: LayeredWindow::new(win, w, h)?,
+                        bitmap: LayeredWindow::new(win, [x, y], view.pixels)?,
                         state: Default::default(),
                     })
                 })

@@ -1,10 +1,10 @@
 //! Windows fallback for drivers without a transparent swap chain.
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 
 use cat_core::{tr, tr_format};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, POINT, SIZE},
     Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
         CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
@@ -16,6 +16,8 @@ use winit::window::Window;
 
 pub(super) struct LayeredWindow {
     hwnd: HWND,
+    destination: POINT,
+    size: SIZE,
     dc: HDC,
     bitmap: HBITMAP,
     bits: *mut u8,
@@ -42,7 +44,11 @@ fn dib_layout(width: u32, height: u32) -> Option<(i32, i32, usize)> {
 }
 
 impl LayeredWindow {
-    pub(super) fn new(window: &Window, width: u32, height: u32) -> Result<Self, String> {
+    pub(super) fn new(
+        window: &Window,
+        origin: [i32; 2],
+        pixels: (u32, u32),
+    ) -> Result<Self, String> {
         let Some(RawWindowHandle::Win32(handle)) = window.window_handle().ok().map(|h| h.as_raw())
         else {
             return Err(tr!(
@@ -52,10 +58,10 @@ impl LayeredWindow {
             )
             .to_owned());
         };
-        Self::allocate(handle.hwnd.get() as HWND, width, height)
+        Self::allocate(handle.hwnd.get() as HWND, origin, pixels)
     }
 
-    fn allocate(hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
+    fn allocate(hwnd: HWND, [x, y]: [i32; 2], (width, height): (u32, u32)) -> Result<Self, String> {
         let (bi_width, bi_height, len) = dib_layout(width, height).ok_or_else(|| {
             tr_format!(
                 "透明位图尺寸无效（{width}×{height}）",
@@ -86,6 +92,11 @@ impl LayeredWindow {
             unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
         let layer = Self {
             hwnd,
+            destination: POINT { x, y },
+            size: SIZE {
+                cx: bi_width,
+                cy: -bi_height, // Only the top-down DIB uses a negative height.
+            },
             dc,
             bitmap,
             bits: bits.cast(),
@@ -115,14 +126,15 @@ impl LayeredWindow {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        // Keep the HWND's live position and size. Never drive a second
-        // resize from a paint while a DPI change is being delivered.
+        // On Windows 11 build 26300 a null destination/size can report
+        // success without displaying the bitmap (#7). sync_displays rebuilds
+        // the layer and its physical bounds together on layout changes.
         let ok = unsafe {
             UpdateLayeredWindow(
                 self.hwnd,
                 null_mut(),
-                null(),
-                null(),
+                &self.destination,
+                &self.size,
                 self.dc,
                 &POINT::default(),
                 0,
@@ -152,19 +164,70 @@ impl Drop for LayeredWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ptr::null;
+
+    #[test]
+    fn present_applies_the_destination_in_virtual_screen_pixels() {
+        check_destination([0, 0], (1280, 1024));
+        check_destination([-1080, -120], (1080, 1920));
+    }
+
+    fn check_destination(origin: [i32; 2], pixels: (u32, u32)) {
+        use windows_sys::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetWindowRect, WS_EX_LAYERED, WS_POPUP,
+            },
+        };
+        // A hidden, deliberately mismatched HWND makes missing destination
+        // arguments observable even on systems that accept a null POINT/SIZE.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED,
+                windows_sys::core::w!("STATIC"),
+                null(),
+                WS_POPUP,
+                100,
+                100,
+                40,
+                28,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "{}", win_error("CreateWindowExW"));
+        let mut layer = LayeredWindow::allocate(hwnd, origin, pixels).unwrap();
+        layer.pixels()[..4].copy_from_slice(&[0, 0, 255, 255]);
+        let result = layer.present();
+        let mut rect = RECT::default();
+        let read = unsafe { GetWindowRect(hwnd, &mut rect) };
+        unsafe { DestroyWindow(hwnd) };
+        result.unwrap();
+        assert_ne!(read, 0);
+        assert_eq!([rect.left, rect.top], origin);
+        assert_eq!(
+            (
+                rect.left.abs_diff(rect.right),
+                rect.top.abs_diff(rect.bottom)
+            ),
+            pixels
+        );
+    }
 
     #[test]
     fn gdi_reads_the_top_row_and_replacement_starts_transparent() {
         use windows_sys::Win32::Graphics::Gdi::GetPixel;
 
         // No window is needed to exercise the in-memory DC.
-        let mut layer = LayeredWindow::allocate(null_mut(), 3, 2).unwrap();
+        let mut layer = LayeredWindow::allocate(null_mut(), [0, 0], (3, 2)).unwrap();
         layer.pixels()[..4].copy_from_slice(&[0, 0, 255, 255]);
         assert_eq!(unsafe { GetPixel(layer.dc, 0, 0) }, 0x0000ff);
         assert_eq!(unsafe { GetPixel(layer.dc, 0, 1) }, 0);
-        assert!(LayeredWindow::allocate(null_mut(), u32::MAX, 1).is_err());
+        assert!(LayeredWindow::allocate(null_mut(), [0, 0], (u32::MAX, 1)).is_err());
         assert_eq!(&layer.pixels()[..4], &[0, 0, 255, 255]);
-        let mut layer = LayeredWindow::allocate(null_mut(), 2, 1).unwrap();
+        let mut layer = LayeredWindow::allocate(null_mut(), [0, 0], (2, 1)).unwrap();
         assert_eq!(layer.pixels(), &[0; 8]);
     }
 
