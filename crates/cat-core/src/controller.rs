@@ -241,12 +241,6 @@ impl CatWorld {
             self.pursuit.direct(self.pointer.pos);
             self.dot_alpha = 1.;
             self.motion.frozen = false;
-            if matches!(
-                self.action,
-                CatAction::Sit | CatAction::LieDown | CatAction::Sleep
-            ) {
-                self.start(CatAction::Idle);
-            }
         } else {
             self.motion.follow = self.user_follow;
         }
@@ -812,8 +806,7 @@ impl CatWorld {
                 {
                     self.motion.face_viewer(self.target(), self.params.scale());
                 }
-                if !self.pointer_mode
-                    && self.paws.drag_origin.is_none()
+                if self.paws.drag_origin.is_none()
                     && self.paws.queue.is_empty()
                     && !self.pursuit.active()
                     && self.motion.settled()
@@ -831,7 +824,6 @@ impl CatWorld {
                 self.anim_time = 0.;
                 self.progress = 0.;
             }
-            Sit if self.pointer_mode => self.start(Idle),
             Sit if self.anim_time >= 0.2 && self.idle >= f64::from(self.params.idle_sleep_secs) => {
                 self.start(LieDown)
             }
@@ -1047,9 +1039,8 @@ impl CatWorld {
         self.motion.frozen = watching
             || puzzled
             || matches!(self.action, SpinFall)
-            || (!self.pointer_mode
-                && (matches!(self.action, Sit | LieDown | Sleep)
-                    || (self.action == WakeUp && !self.fast_wake)));
+            || matches!(self.action, Sit | LieDown | Sleep)
+            || (self.action == WakeUp && !self.fast_wake);
         let (target, speed) = self.steer(dt, velocity, hold);
         let cursor = (!puzzled).then_some(self.pointer.pos);
         // During a slow start the wake animation can play, but the eyes
