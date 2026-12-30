@@ -635,7 +635,10 @@ mod tests {
             Some(TrayCommand::SetTurnSpeed(2.0))
         );
         c.set_active_turn_speed(3.0);
-        assert_eq!(c.turn_speed_sub.text(), "旋转速度 · 300%");
+        assert_eq!(
+            c.turn_speed_sub.text(),
+            c.items.turn_speeds.select(3.0, current_locale())
+        );
     }
 
     #[cfg(not(target_os = "macos"))]

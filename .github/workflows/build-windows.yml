@@ -30,7 +30,7 @@ jobs:
       - name: Checkout tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: main
 
       - name: Select stable Rust toolchain
         shell: bash
@@ -47,6 +47,7 @@ jobs:
       - name: Package flat cat-cursor.exe zip
         shell: bash
         run: |
+          python -c "import sys, tomllib; v = tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version']; assert sys.argv[1] == 'v' + v, (v, sys.argv[1])" "$TAG"
           mkdir -p dist
           ZIP="dist/cat-cursor-${TAG}-windows-x86_64.zip"
           python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED); z.write('target/release/cat-cursor.exe', 'cat-cursor.exe'); z.close()" "$ZIP"
