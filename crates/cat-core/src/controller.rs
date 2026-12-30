@@ -100,6 +100,8 @@ pub struct CatWorld {
     pub show_cat: bool,
     pub dot_mode: DotMode,
     pub coat: CatCoat,
+    pointer_mode: bool,
+    user_follow: FollowSettings,
     pointer: Pointer,
     motion: Motion,
     pursuit: Pursuit,
@@ -132,6 +134,8 @@ impl CatWorld {
             show_cat: true,
             dot_mode: DotMode::Off,
             coat: CatCoat::default(),
+            pointer_mode: false,
+            user_follow: FollowSettings::default(),
             pointer: Pointer::default(),
             motion: Motion::default(),
             pursuit: Pursuit::default(),
@@ -206,12 +210,45 @@ impl CatWorld {
 
     /// Apply user preferences without changing skin limits or resetting the cat.
     pub fn set_follow(&mut self, settings: FollowSettings) {
+        self.user_follow = settings.normalized();
+        if self.pointer_mode {
+            return;
+        }
         if self.motion.follow.track_path && !settings.track_path {
             self.pursuit.direct(self.pointer.pos);
         }
-        self.motion.follow = settings.normalized();
+        self.motion.follow = self.user_follow;
         if self.motion.follow.give_way_scale == 0. && self.motion.resting() {
             self.plant();
+        }
+    }
+
+    pub fn set_pointer_mode(&mut self, active: bool) {
+        if self.pointer_mode == active {
+            return;
+        }
+        self.pointer_mode = active;
+        self.motion.set_pointer_mode(active);
+        if active {
+            self.motion.follow = FollowSettings {
+                speed: self.params.max_speed,
+                track_path: false,
+                fatigue: self.user_follow.fatigue,
+                keep_distance: 0.,
+                give_way_scale: 0.,
+            }
+            .normalized();
+            self.pursuit.direct(self.pointer.pos);
+            self.dot_alpha = 1.;
+            self.motion.frozen = false;
+            if matches!(
+                self.action,
+                CatAction::Sit | CatAction::LieDown | CatAction::Sleep
+            ) {
+                self.start(CatAction::Idle);
+            }
+        } else {
+            self.motion.follow = self.user_follow;
         }
     }
 
@@ -248,10 +285,14 @@ impl CatWorld {
             coat: self.coat,
             show_cat: self.show_cat,
             dot_mode: self.dot_mode,
+            dot_alpha: self.dot_alpha,
+            pointer_mode: self.pointer_mode,
+            user_follow: self.user_follow,
             ..Self::new(self.params.clone())
         };
         next.motion.movement = self.motion.movement;
         next.motion.follow = self.motion.follow;
+        next.motion.set_pointer_mode(self.pointer_mode);
         next.motion.turn_radius = self.motion.turn_radius;
         next.set_bounds(width, height);
         let local = Point(x, y);
@@ -760,7 +801,8 @@ impl CatWorld {
         match self.action {
             Idle | Walk | Run => {
                 self.progress = self.progress.fract();
-                if self.paws.drag_origin.is_none()
+                if !self.pointer_mode
+                    && self.paws.drag_origin.is_none()
                     && self.paws.queue.is_empty()
                     && !self.pursuit.active()
                     && self.motion.settled()
@@ -778,6 +820,7 @@ impl CatWorld {
                 self.anim_time = 0.;
                 self.progress = 0.;
             }
+            Sit if self.pointer_mode => self.start(Idle),
             Sit if self.anim_time >= 0.2 && self.idle >= f64::from(self.params.idle_sleep_secs) => {
                 self.start(LieDown)
             }
@@ -883,7 +926,8 @@ impl CatWorld {
                 .pointer
                 .last_move
                 .is_some_and(|time| self.clock - time > pause);
-        if matches!(self.action, Idle | Walk | Run)
+        if !self.pointer_mode
+            && matches!(self.action, Idle | Walk | Run)
             && !self.motion.resting()
             && self.motion.follow.give_way_scale > 0.
             && self.paws.drag_origin.is_none()
@@ -897,7 +941,10 @@ impl CatWorld {
                 .step_aside(self.pointer.pos, scale, self.params.max_speed);
             self.emit(Event::Retreat);
         }
-        let (guide, speed) = if self.motion.resting()
+        let (guide, speed) = if self.pointer_mode {
+            self.pursuit.direct(self.pointer.pos);
+            (self.pointer.pos, velocity)
+        } else if self.motion.resting()
             || self.action.is_striking()
             || !self.paws.queue.is_empty()
             || matches!(self.action, Stretch | Purr360 | SpinFall)
@@ -988,8 +1035,10 @@ impl CatWorld {
         }
         self.motion.frozen = watching
             || puzzled
-            || matches!(self.action, Sit | LieDown | Sleep | SpinFall)
-            || (self.action == WakeUp && !self.fast_wake);
+            || matches!(self.action, SpinFall)
+            || (!self.pointer_mode
+                && (matches!(self.action, Sit | LieDown | Sleep)
+                    || (self.action == WakeUp && !self.fast_wake)));
         let (target, speed) = self.steer(dt, velocity, hold);
         let cursor = (!puzzled).then_some(self.pointer.pos);
         // During a slow start the wake animation can play, but the eyes

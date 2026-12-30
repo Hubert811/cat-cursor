@@ -1,7 +1,7 @@
 //! One scheduling policy for winit and Wayland. Keep a brief grace period between
 //! pointer samples so an intermittent mouse doesn't toggle the rate every frame.
 use crate::config::DisplayConfig;
-use cat_core::{CatAction, MovementMode, RenderState};
+use cat_core::{CatAction, CursorMode, MovementMode, RenderState};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -18,6 +18,9 @@ impl FramePacer {
         now: Instant,
     ) -> Duration {
         let active = display.fps_limit.clamp(15, 240);
+        if display.cursor_mode == CursorMode::Replace {
+            return Duration::from_secs_f64(1.0 / f64::from(active));
+        }
         let idle = display.idle_fps.clamp(10, active);
         let sleep = display.sleep_fps.clamp(10, idle);
         let pointer = frame.has_cursor.then_some(frame.cursor_pos);
@@ -161,5 +164,27 @@ mod tests {
             }
         }
         panic!("no scroll reaction after waking up");
+    }
+
+    #[test]
+    fn pointer_mode_always_polls_at_active_rate_even_when_idle_or_cat_hidden() {
+        let mut clock = FramePacer::default();
+        let mut world = CatWorld::new(Default::default());
+        world.dot_mode = cat_core::DotMode::Off;
+        let mut frame = world.snapshot();
+        frame.show_cat = false;
+        frame.show_dot = false;
+        frame.has_cursor = false;
+        frame.action = CatAction::Sleep;
+        let t = Instant::now();
+        let display: DisplayConfig = toml::from_str(
+            "cursor_mode = \"replace\"\nfps_limit = 144\ndynamic_fps = true\nsleep_fps = 12",
+        )
+        .unwrap();
+        assert_eq!(clock.interval(&display, &frame, t), rate(144));
+        assert_eq!(
+            clock.interval(&display, &frame, t + Duration::from_secs(5)),
+            rate(144)
+        );
     }
 }

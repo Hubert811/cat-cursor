@@ -23,7 +23,7 @@ use crate::footprints::{Trail, TrailGpu};
 use crate::rig::{ProceduralCatRig, RIG_TEX_SIZE};
 use crate::safe_area::{Frame, SafeArea};
 
-/// 定位圆点视觉样式配置（常驻模式为白芯 + 1px 黑色高对比度描边；智能模式为柔和三层同心环）
+/// 定位圆点视觉样式配置（常驻模式为近黑内芯 + 3px 白色描边（外径 16px）；智能模式为柔和三层同心环）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DotStyle {
     pub radius: f32,
@@ -35,10 +35,10 @@ pub struct DotStyle {
 impl Default for DotStyle {
     fn default() -> Self {
         Self {
-            radius: 4.0,
-            stroke_width: 1.0,
-            fill_rgba: [1.0, 1.0, 1.0, 1.0],
-            stroke_rgba: [0.0, 0.0, 0.0, 1.0],
+            radius: 5.0,
+            stroke_width: 3.0,
+            fill_rgba: [0.019607844, 0.019607844, 0.019607844, 1.0],
+            stroke_rgba: [1.0, 1.0, 1.0, 1.0],
         }
     }
 }

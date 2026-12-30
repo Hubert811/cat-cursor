@@ -23,7 +23,7 @@ struct DotUniform {
     fill_rgba: vec4<f32>,
     stroke_rgba: vec4<f32>,
     _pad: vec2<u32>,
-    // mode: 0 = 高对比度白芯黑边, 1 = cat-cursor-xi 柔和三层同心定位环, 2 = 点击扩散涟漪
+    // mode: 0 = 高对比度深黑芯白边, 1 = cat-cursor-xi 柔和三层同心定位环, 2 = 点击扩散涟漪
     style_mode: u32,
     alpha: f32,
 }
@@ -168,7 +168,7 @@ fn fs_dot(in: DotVsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col, a);
     }
 
-    // 模式 0：常驻高对比度白芯 + 黑色抗锯齿描边
+    // 模式 0：常驻高对比度近黑内芯 + 白色抗锯齿描边
     let outer_edge = dot.radius + dot.stroke_width;
     let outer_cov = 1.0 - smoothstep(outer_edge - aa, outer_edge + aa, dist);
     if outer_cov <= 0.001 {

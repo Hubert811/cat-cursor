@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::skins::{self, Skin};
 use cat_core::i18n::{Language, set_locale};
-use cat_core::{CatCoat, CatWorld, DotMode, PhysicsParams, tr};
+use cat_core::{CatCoat, CatWorld, CursorMode, DotMode, PhysicsParams, tr};
 use cat_render::{DotStyle, SkinAtlas, SkinSource};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -30,6 +30,7 @@ pub struct AppConfig {
 pub struct DisplayConfig {
     pub language: Language,
     pub show_cat: bool,
+    pub cursor_mode: CursorMode,
     /// 兼容旧版配置字段；优先使用 [dot].mode
     pub show_dot: Option<bool>,
     pub fps_limit: u32,
@@ -43,6 +44,7 @@ impl Default for DisplayConfig {
         Self {
             language: Language::Auto,
             show_cat: true,
+            cursor_mode: CursorMode::default(),
             show_dot: None,
             fps_limit: 60,
             dynamic_fps: true,
@@ -134,16 +136,16 @@ impl Default for SkinConfig {
 }
 
 const fn default_dot_radius() -> f32 {
-    4.0
+    5.0
 }
 const fn default_dot_stroke() -> f32 {
-    1.0
+    3.0
 }
 const fn default_dot_fill() -> [f32; 4] {
-    [1.0, 1.0, 1.0, 1.0]
+    [0.019607844, 0.019607844, 0.019607844, 1.0]
 }
 const fn default_dot_stroke_rgba() -> [f32; 4] {
-    [0.0, 0.0, 0.0, 1.0]
+    [1.0, 1.0, 1.0, 1.0]
 }
 fn default_preset() -> String {
     CatCoat::default().id().to_owned()
@@ -287,6 +289,16 @@ impl AppConfig {
         set_locale(language.resolve());
         let value = toml_edit::value(language.code()).to_string();
         Self::persist(path, "display", "language", &value);
+    }
+
+    pub fn set_cursor_mode(&mut self, mode: CursorMode, path: &mut Option<PathBuf>) {
+        self.display.cursor_mode = mode;
+        let value = toml_edit::value(match mode {
+            CursorMode::Follow => "follow",
+            CursorMode::Replace => "replace",
+        })
+        .to_string();
+        Self::persist(path, "display", "cursor_mode", &value);
     }
 
     fn persist(path: &mut Option<PathBuf>, section: &str, key: &str, literal: &str) {
@@ -765,6 +777,52 @@ mod tests {
             );
             assert!(encoded.get("language").is_none());
         }
+    }
+
+    #[test]
+    fn dot_style_defaults_match_official_replacement_cursor() {
+        let cfg = DotConfig::default();
+        let style = AppConfig::default().to_dot_style();
+        assert_eq!(cfg.mode, DotMode::Off);
+        assert_eq!((style.radius, style.stroke_width), (5.0, 3.0));
+        assert!((style.fill_rgba[0] - 5.0 / 255.0).abs() < 1e-5);
+        assert_eq!(style.fill_rgba[3], 1.0);
+        assert_eq!(style.stroke_rgba, [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn cursor_mode_defaults_off_and_persists_and_reloads_with_unknown_fields() {
+        assert_eq!(AppConfig::default().display.cursor_mode, CursorMode::Follow);
+        assert_eq!(
+            toml::from_str::<AppConfig>("[display]\nshow_cat = true\n")
+                .unwrap()
+                .display
+                .cursor_mode,
+            CursorMode::Follow
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pet.toml");
+        let original = "[display]\r\ncursor_mode = \"follow\" # mode\r\nfps_limit = 90\r\n[dot]\r\nmode = \"smart\"\r\n[plugin]\r\nextra = 'keep'\r\n";
+        fs::write(&file, original).unwrap();
+        let (mut config, mut path) = AppConfig::load(Some(&file));
+        assert_eq!(config.display.cursor_mode, CursorMode::Follow);
+
+        config.set_cursor_mode(CursorMode::Replace, &mut path);
+        assert_eq!(config.display.cursor_mode, CursorMode::Replace);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            original.replace("\"follow\"", "\"replace\"")
+        );
+        let (reloaded, _) = AppConfig::load(path.as_deref());
+        assert_eq!(reloaded.display.cursor_mode, CursorMode::Replace);
+        assert_eq!(reloaded.resolved_dot_mode(), DotMode::Smart);
+        assert_eq!(reloaded.display.fps_limit, 90);
+
+        let (mut reloaded, mut path2) = AppConfig::load(path.as_deref());
+        reloaded.set_cursor_mode(CursorMode::Follow, &mut path2);
+        let (again, _) = AppConfig::load(path2.as_deref());
+        assert_eq!(again.display.cursor_mode, CursorMode::Follow);
     }
 
     #[test]

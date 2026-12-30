@@ -149,6 +149,35 @@ impl CatCoat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorMode {
+    #[default]
+    Follow,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerEffects {
+    pub mode_active: bool,
+    pub hide_system_cursor: bool,
+}
+
+impl PointerEffects {
+    pub fn from_inputs(
+        mode: CursorMode,
+        cat_visible: bool,
+        dot_mode: DotMode,
+        platform_can_hide: bool,
+    ) -> Self {
+        let mode_active = mode == CursorMode::Replace && cat_visible;
+        Self {
+            mode_active,
+            hide_system_cursor: mode_active && dot_mode == DotMode::Always && platform_can_hide,
+        }
+    }
+}
+
 /// 定位圆点显示策略
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -158,7 +187,7 @@ pub enum DotMode {
     Off,
     /// 智能淡入：平时隐藏，仅在小猫大幅落后（>70px）或转圈晕眩时柔和淡入三层定位环
     Smart,
-    /// 常驻高对比度白芯黑边圆点（适合配合隐藏系统光标使用）
+    /// 常驻高对比度深黑芯白边圆点（适合配合隐藏系统光标使用）
     Always,
 }
 

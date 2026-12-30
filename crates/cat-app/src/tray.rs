@@ -1,7 +1,7 @@
 mod manager;
 use crate::config::AppConfig;
 use cat_core::i18n::{Language, Locale, current_locale};
-use cat_core::{CatCoat, DotMode, GlobalInput, tr_format};
+use cat_core::{CatCoat, CursorMode, DotMode, GlobalInput, tr_format};
 use std::path::PathBuf;
 use tracing::{info, warn};
 use tray_icon::{
@@ -13,6 +13,7 @@ use tray_icon::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayCommand {
     ToggleCat,
+    ToggleReplaceCursor,
     SetDotMode(DotMode),
     SetCoat(CatCoat),
     SetScale(f32),
@@ -59,6 +60,7 @@ impl ScaleChoices {
 // Keep the native handles through language changes. Labels can be translated
 // without detaching the menu or invalidating events queued under an old ID.
 struct TrayItems {
+    replace_cursor: CheckMenuItem,
     toggle_cat: MenuItem,
     loading: MenuItem,
     meow: MenuItem,
@@ -86,6 +88,7 @@ impl TrayItems {
         }
         let item = || MenuItem::new("", true, None);
         Self {
+            replace_cursor: CheckMenuItem::new("", true, false, None),
             toggle_cat: item(),
             loading: item(),
             meow: item(),
@@ -99,6 +102,11 @@ impl TrayItems {
     }
 
     fn relabel(&self, language: Language, locale: Locale) {
+        self.replace_cursor.set_text(locale.text(
+            "实时紧贴跟随",
+            "リアルタイム追従",
+            "Real-time Tight Follow",
+        ));
         self.loading
             .set_text(locale.text("加载中", "読み込み中", "Loading"));
         self.meow
@@ -140,6 +148,8 @@ impl TrayItems {
             Some(TrayCommand::Preview(GlobalInput::Meow))
         } else if id == self.reload.id() {
             Some(TrayCommand::ReloadConfig)
+        } else if id == self.replace_cursor.id() {
+            Some(TrayCommand::ToggleReplaceCursor)
         } else if id == self.quit.id() {
             Some(TrayCommand::Quit)
         } else {
@@ -187,6 +197,7 @@ impl TrayController {
             visible: config.display.show_cat,
         };
         controller.set_active_language(config.display.language, initial_scale);
+        controller.set_active_cursor_mode(config.display.cursor_mode);
         controller.sync_skin(config);
         controller
     }
@@ -245,6 +256,7 @@ impl TrayController {
         }
         let _ = self.manager.tools.append_items(&[
             &self.dot_sub,
+            &self.items.replace_cursor,
             &self.language_sub,
             &PredefinedMenuItem::separator(),
             &self.manager.launch,
@@ -308,6 +320,12 @@ impl TrayController {
 
     pub fn set_active_dot_mode(&self, active: DotMode) {
         check_active(&self.items.dots, active);
+    }
+
+    pub fn set_active_cursor_mode(&self, mode: CursorMode) {
+        self.items
+            .replace_cursor
+            .set_checked(mode == CursorMode::Replace);
     }
 
     pub fn set_active_scale(&self, active: f32) {
@@ -500,6 +518,7 @@ mod tests {
         assert_eq!(ids[6], *c.manager.tools.id());
         assert_eq!(ids[8], *c.items.quit.id());
         for id in [
+            c.items.replace_cursor.id(),
             c.language_sub.id(),
             c.dot_sub.id(),
             c.items.reload.id(),
@@ -507,6 +526,22 @@ mod tests {
         ] {
             assert!(c.manager.tools.items().iter().any(|row| row.id() == id));
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn replace_cursor_item_lives_in_settings_and_maps_to_toggle() {
+        let mut config = AppConfig::default();
+        config.display.cursor_mode = CursorMode::Replace;
+        let (c, _root) = menus(&config);
+        assert_eq!(
+            c.items.command(c.items.replace_cursor.id()),
+            Some(TrayCommand::ToggleReplaceCursor)
+        );
+        assert!(c.items.replace_cursor.is_checked());
+        c.set_active_cursor_mode(CursorMode::Follow);
+        assert!(!c.items.replace_cursor.is_checked());
+        assert_eq!(c.items.replace_cursor.text(), "Real-time Tight Follow");
     }
 
     #[cfg(not(target_os = "macos"))]

@@ -654,6 +654,19 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
     let mut world = CatWorld::new(config.to_physics_params());
     world.show_cat = config.display.show_cat;
     world.dot_mode = config.resolved_dot_mode();
+    world.set_pointer_mode(
+        world.show_cat && config.display.cursor_mode == cat_core::CursorMode::Replace,
+    );
+    if config.display.cursor_mode == cat_core::CursorMode::Replace {
+        warn!(
+            "{}",
+            tr!(
+                "Hyprland/Wayland 不支持在此模式下隐藏系统光标，已保留系统光标并显示圆点",
+                "Hyprland/Wayland ではシステムカーソルを隠さず、ドットと猫を表示します",
+                "System cursor hiding is unsupported on Hyprland/Wayland; keeping the system cursor visible with the dot"
+            )
+        );
+    }
     let skin = config.load_skin(&mut world, config_path.as_deref());
     let phys_w = app.width.saturating_mul(app.scale_factor as u32).max(1);
     let phys_h = app.height.saturating_mul(app.scale_factor as u32).max(1);
@@ -749,6 +762,29 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                 TrayCommand::ToggleCat => {
                     world.show_cat = !world.show_cat;
                     tray.set_visible(world.show_cat);
+                    world.set_pointer_mode(
+                        world.show_cat
+                            && config.display.cursor_mode == cat_core::CursorMode::Replace,
+                    );
+                }
+                TrayCommand::ToggleReplaceCursor => {
+                    let next = match config.display.cursor_mode {
+                        cat_core::CursorMode::Follow => cat_core::CursorMode::Replace,
+                        cat_core::CursorMode::Replace => cat_core::CursorMode::Follow,
+                    };
+                    config.set_cursor_mode(next, &mut config_path);
+                    world.set_pointer_mode(world.show_cat && next == cat_core::CursorMode::Replace);
+                    tray.set_active_cursor_mode(next);
+                    if next == cat_core::CursorMode::Replace {
+                        warn!(
+                            "{}",
+                            tr!(
+                                "Hyprland/Wayland 不支持在此模式下隐藏系统光标，已保留系统光标并显示圆点",
+                                "Hyprland/Wayland ではシステムカーソルを隠さず、ドットと猫を表示します",
+                                "System cursor hiding is unsupported on Hyprland/Wayland; keeping the system cursor visible with the dot"
+                            )
+                        );
+                    }
                 }
                 TrayCommand::Preview(input) => world.push_input(input),
                 TrayCommand::SetLanguage(language) => {
@@ -799,6 +835,11 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     world.set_scale(world.params.cat_scale);
                     world.show_cat = config.display.show_cat;
                     world.dot_mode = config.resolved_dot_mode();
+                    world.set_pointer_mode(
+                        world.show_cat
+                            && config.display.cursor_mode == cat_core::CursorMode::Replace,
+                    );
+                    tray.set_active_cursor_mode(config.display.cursor_mode);
                     dot_style = config.to_dot_style();
                     renderer.reload_skin(config.load_skin(&mut world, config_path.as_deref()));
                     tray.set_visible(world.show_cat);

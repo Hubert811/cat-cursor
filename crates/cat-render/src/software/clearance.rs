@@ -86,3 +86,131 @@ fn shaoye_leaves_room_while_approaching_a_click_and_after_a_short_backstep() {
         );
     }
 }
+
+#[test]
+fn pointer_mode_steps_aside_so_cursor_never_rest_on_cat() {
+    const W: usize = 1200;
+    const H: usize = 1000;
+    let mut pixels = vec![0; W * H * 4];
+    let mut render = SoftwareRenderer::new(SkinSource::ProceduralVector);
+
+    fn min_gap(pixels: &[u8], pose: &cat_core::RenderState, w: usize, h: usize) -> f32 {
+        let (x, y) = pose.cursor_pos;
+        let mut gap = f32::INFINITY;
+        for row in (y as usize).saturating_sub(150)..(y as usize + 150).min(h) {
+            for col in (x as usize).saturating_sub(150)..(x as usize + 150).min(w) {
+                if pixels[(row * w + col) * 4 + 3] > 160 {
+                    gap = gap.min((row as f32 + 0.5 - y).hypot(col as f32 + 0.5 - x));
+                }
+            }
+        }
+        gap
+    }
+
+    let mut render_pose = |pose: &cat_core::RenderState| {
+        let mut clean = *pose;
+        clean.ripples = [None; 4];
+        clean.click_ripple = None;
+        clean.show_dot = false;
+        render.render(
+            &mut pixels,
+            (W as u32, H as u32),
+            1.,
+            &clean,
+            &DotStyle::default(),
+            1.,
+        );
+        min_gap(&pixels, &clean, W, H)
+    };
+
+    for scale in [0.6, 1.0, 1.6] {
+        for deg in (0..360).step_by(30) {
+            let mut w = CatWorld::new(Default::default());
+            w.set_scale(scale);
+            w.set_pointer_mode(true);
+            w.switch_screen(W as f32, H as f32, 600., 500.);
+            for _ in 0..60 {
+                w.step(1. / 60.);
+            }
+            let (cx, cy) = w.snapshot().cat_pos;
+            let rad = (deg as f32).to_radians();
+            for step in 1..=30 {
+                let r = 60. * (1. - step as f32 / 30.);
+                w.push_input(GlobalInput::PointerMove {
+                    x: cx + rad.cos() * r,
+                    y: cy + rad.sin() * r,
+                });
+                w.step(1. / 60.);
+            }
+            w.push_input(GlobalInput::PointerMove { x: cx, y: cy });
+            for settle in 1..=60 {
+                w.step(1. / 60.);
+                if settle == 30 || settle == 60 {
+                    let pose = w.snapshot();
+                    let gap = render_pose(&pose);
+                    assert!(
+                        gap >= 10.,
+                        "scale {scale} deg {deg} settle {settle}: gap {gap:.1}"
+                    );
+                }
+            }
+        }
+
+        let mut w = CatWorld::new(Default::default());
+        w.set_scale(scale);
+        w.set_pointer_mode(true);
+        w.switch_screen(W as f32, H as f32, 600., 500.);
+        for _ in 0..60 {
+            w.step(1. / 60.);
+        }
+        for i in 0..240 {
+            let a = i as f32 * 0.035;
+            let (cx, cy) = w.snapshot().cat_pos;
+            w.push_input(GlobalInput::PointerMove {
+                x: cx + a.cos() * 30.,
+                y: cy + a.sin() * 30.,
+            });
+            w.step(1. / 60.);
+        }
+        for _ in 0..45 {
+            w.step(1. / 60.);
+        }
+        let pose = w.snapshot();
+        let gap = render_pose(&pose);
+        assert!(gap >= 10., "orbit scale {scale}: gap {gap:.1}");
+    }
+
+    for (ax, ay) in [
+        (600., 500.),
+        (40., 40.),
+        (1160., 960.),
+        (1160., 40.),
+        (40., 960.),
+    ] {
+        for deg in [0f32, 90., 180., 270.] {
+            let mut w = CatWorld::new(Default::default());
+            w.set_pointer_mode(true);
+            w.switch_screen(W as f32, H as f32, ax, ay);
+            for _ in 0..60 {
+                w.step(1. / 60.);
+            }
+            let rad = deg.to_radians();
+            for i in 0..=90 {
+                let t = i as f32 / 60.;
+                w.push_input(GlobalInput::PointerMove {
+                    x: ax - rad.cos() * 80. + rad.cos() * t * 100.,
+                    y: ay - rad.sin() * 80. + rad.sin() * t * 100.,
+                });
+                w.step(1. / 60.);
+                if i % 18 == 0 {
+                    let pose = w.snapshot();
+                    let gap = render_pose(&pose);
+                    assert!(
+                        gap >= 10.,
+                        "drag from ({ax},{ay}) deg {deg} step {i}: gap {gap:.1}"
+                    );
+                }
+            }
+        }
+    }
+}
