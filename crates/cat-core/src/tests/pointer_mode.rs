@@ -33,22 +33,18 @@ fn cursor_mode_defaults_to_follow_and_roundtrips_toml() {
 }
 
 #[test]
-fn pointer_effects_never_hide_cursor_without_cat_or_dot_or_platform_support() {
+fn pointer_effects_stay_inactive_while_cat_hidden_and_only_hide_on_supported_platforms() {
     let follow = PointerEffects::from_inputs(CursorMode::Follow, true, true);
-    assert!(!follow.mode_active && !follow.hide_system_cursor && !follow.force_dot);
+    assert!(!follow.mode_active && !follow.hide_system_cursor);
 
     let active = PointerEffects::from_inputs(CursorMode::Replace, true, true);
-    assert!(
-        active.mode_active && active.hide_system_cursor && active.force_dot && active.tight_follow
-    );
+    assert!(active.mode_active && active.hide_system_cursor);
 
     let cat_hidden = PointerEffects::from_inputs(CursorMode::Replace, false, true);
-    assert!(!cat_hidden.hide_system_cursor);
-    assert!(cat_hidden.force_dot);
+    assert!(!cat_hidden.mode_active && !cat_hidden.hide_system_cursor);
 
     let unsupported = PointerEffects::from_inputs(CursorMode::Replace, true, false);
-    assert!(!unsupported.hide_system_cursor);
-    assert!(unsupported.force_dot);
+    assert!(unsupported.mode_active && !unsupported.hide_system_cursor);
 }
 
 #[test]

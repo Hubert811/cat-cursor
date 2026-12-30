@@ -90,9 +90,6 @@ struct WinMacApp {
     pacing: super::pacing::FramePacer,
     interval: Duration,
     cursor_guard: cursor_guard::SystemCursorGuard,
-    trace_file: Option<PathBuf>,
-    trace_ticks: u32,
-    cmd_file: Option<PathBuf>,
 
     #[cfg(target_os = "macos")]
     _mac_monitor: Option<macos_native::GlobalMouseMonitor>,
@@ -125,9 +122,6 @@ impl WinMacApp {
             pacing: Default::default(),
             interval: Duration::ZERO,
             cursor_guard: cursor_guard::SystemCursorGuard::new(),
-            trace_file: std::env::var_os("CAT_CURSOR_TRACE_FILE").map(PathBuf::from),
-            trace_ticks: 0,
-            cmd_file: std::env::var_os("CAT_CURSOR_CMD_FILE").map(PathBuf::from),
             #[cfg(target_os = "macos")]
             _mac_monitor: None,
         }
@@ -194,27 +188,11 @@ impl WinMacApp {
             ));
         }
         self.poll_platform_input();
-        let mut cmds = self
+        let cmds = self
             .tray
             .as_mut()
             .map(|t| t.poll_commands(&self.config, &mut self.config_path, &mut self.world))
             .unwrap_or_default();
-        if let Some(path) = &self.cmd_file
-            && let Ok(text) = std::fs::read_to_string(path)
-            && !text.trim().is_empty()
-        {
-            let _ = std::fs::remove_file(path);
-            let cmd = match text.trim() {
-                "toggle_replace" => Some(TrayCommand::ToggleReplaceCursor),
-                "toggle_cat" => Some(TrayCommand::ToggleCat),
-                "reload" => Some(TrayCommand::ReloadConfig),
-                "quit" => Some(TrayCommand::Quit),
-                _ => None,
-            };
-            if let Some(cmd) = cmd {
-                cmds.push(cmd);
-            }
-        }
         for cmd in cmds {
             match cmd {
                 TrayCommand::ToggleCat => {
@@ -299,33 +277,6 @@ impl WinMacApp {
         self.world.step(dt);
 
         let snap = self.world.snapshot();
-        if let Some(path) = &self.trace_file {
-            self.trace_ticks += 1;
-            if self.trace_ticks % 12 == 1 {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                {
-                    let _ = writeln!(
-                        f,
-                        "{:.2},{:.2},{:.2},{:.2},{},{:?},{},{:?},{:.2}",
-                        snap.cursor_pos.0,
-                        snap.cursor_pos.1,
-                        snap.cat_pos.0,
-                        snap.cat_pos.1,
-                        snap.show_dot,
-                        snap.action,
-                        self.tray
-                            .as_ref()
-                            .is_some_and(|t| t.replace_cursor_checked()),
-                        snap.dot_mode,
-                        snap.dot_alpha
-                    );
-                }
-            }
-        }
         self.interval = self.pacing.interval(&self.config.display, &snap, now);
         if let Some(renderer) = self.renderer.as_mut() {
             match renderer.render(&snap, &self.dot_style, self.world.params.cat_scale) {

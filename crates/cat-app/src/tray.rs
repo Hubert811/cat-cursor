@@ -328,11 +328,6 @@ impl TrayController {
             .set_checked(mode == CursorMode::Replace);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub fn replace_cursor_checked(&self) -> bool {
-        self.items.replace_cursor.is_checked()
-    }
-
     pub fn set_active_scale(&self, active: f32) {
         self.scale_sub
             .set_text(self.items.scales.select(active, current_locale()));

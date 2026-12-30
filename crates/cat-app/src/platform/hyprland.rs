@@ -654,7 +654,9 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
     let mut world = CatWorld::new(config.to_physics_params());
     world.show_cat = config.display.show_cat;
     world.dot_mode = config.resolved_dot_mode();
-    world.set_pointer_mode(config.display.cursor_mode == cat_core::CursorMode::Replace);
+    world.set_pointer_mode(
+        world.show_cat && config.display.cursor_mode == cat_core::CursorMode::Replace,
+    );
     if config.display.cursor_mode == cat_core::CursorMode::Replace {
         warn!(
             "{}",
@@ -760,6 +762,10 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                 TrayCommand::ToggleCat => {
                     world.show_cat = !world.show_cat;
                     tray.set_visible(world.show_cat);
+                    world.set_pointer_mode(
+                        world.show_cat
+                            && config.display.cursor_mode == cat_core::CursorMode::Replace,
+                    );
                 }
                 TrayCommand::ToggleReplaceCursor => {
                     let next = match config.display.cursor_mode {
@@ -767,7 +773,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                         cat_core::CursorMode::Replace => cat_core::CursorMode::Follow,
                     };
                     config.set_cursor_mode(next, &mut config_path);
-                    world.set_pointer_mode(next == cat_core::CursorMode::Replace);
+                    world.set_pointer_mode(world.show_cat && next == cat_core::CursorMode::Replace);
                     tray.set_active_cursor_mode(next);
                     if next == cat_core::CursorMode::Replace {
                         warn!(
@@ -830,7 +836,8 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     world.show_cat = config.display.show_cat;
                     world.dot_mode = config.resolved_dot_mode();
                     world.set_pointer_mode(
-                        config.display.cursor_mode == cat_core::CursorMode::Replace,
+                        world.show_cat
+                            && config.display.cursor_mode == cat_core::CursorMode::Replace,
                     );
                     tray.set_active_cursor_mode(config.display.cursor_mode);
                     dot_style = config.to_dot_style();

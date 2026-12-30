@@ -161,18 +161,14 @@ pub enum CursorMode {
 pub struct PointerEffects {
     pub mode_active: bool,
     pub hide_system_cursor: bool,
-    pub force_dot: bool,
-    pub tight_follow: bool,
 }
 
 impl PointerEffects {
     pub fn from_inputs(mode: CursorMode, cat_visible: bool, platform_can_hide: bool) -> Self {
-        let active = mode == CursorMode::Replace;
+        let mode_active = mode == CursorMode::Replace && cat_visible;
         Self {
-            mode_active: active,
-            hide_system_cursor: active && cat_visible && platform_can_hide,
-            force_dot: active,
-            tight_follow: active,
+            mode_active,
+            hide_system_cursor: mode_active && platform_can_hide,
         }
     }
 }
