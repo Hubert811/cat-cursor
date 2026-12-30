@@ -15,7 +15,7 @@ pub use controller::CatWorld;
 pub use input::{GlobalInput, MouseButton};
 pub use movement::{FollowSettings, MovementMode, MovementProfile};
 pub use sprite::{AnimationSpec, FrameUv, SpriteSheetMeta};
-pub use state::{CatAction, CatCoat, Direction8, DotMode};
+pub use state::{CatAction, CatCoat, CursorMode, Direction8, DotMode, PointerEffects};
 
 use serde::{Deserialize, Serialize};
 

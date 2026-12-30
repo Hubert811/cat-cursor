@@ -149,6 +149,34 @@ impl CatCoat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorMode {
+    #[default]
+    Follow,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerEffects {
+    pub mode_active: bool,
+    pub hide_system_cursor: bool,
+    pub force_dot: bool,
+    pub tight_follow: bool,
+}
+
+impl PointerEffects {
+    pub fn from_inputs(mode: CursorMode, cat_visible: bool, platform_can_hide: bool) -> Self {
+        let active = mode == CursorMode::Replace;
+        Self {
+            mode_active: active,
+            hide_system_cursor: active && cat_visible && platform_can_hide,
+            force_dot: active,
+            tight_follow: active,
+        }
+    }
+}
+
 /// 定位圆点显示策略
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

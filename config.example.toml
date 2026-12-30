@@ -6,6 +6,8 @@
 # "zh-CN" 简体中文 · "ja" 日本語 · "en" English
 language = "auto"
 show_cat = true
+# "follow" = 猫追逐系统光标（默认）；"replace" = 替换系统指针（猫 + 圆点），隐藏系统光标并让猫紧贴指针
+cursor_mode = "follow"
 # 移动、点击、退避、皮肤事件与预览使用 fps_limit。关闭动态帧率时始终使用该值。
 fps_limit = 60
 dynamic_fps = true

@@ -205,6 +205,7 @@ pub(crate) struct Motion {
     pub gait: CatAction,
     pub movement: MovementProfile,
     pub follow: FollowSettings,
+    pub pointer_mode: bool,
     pub turn_radius: Option<f32>,
     pub mode: MovementMode,
     pub phase: f32,
@@ -231,7 +232,19 @@ pub(crate) struct Motion {
 
 impl Motion {
     pub fn run_limit(&self, params: &PhysicsParams) -> f32 {
-        self.movement.run.min(self.follow.limit(params.max_speed))
+        if self.pointer_mode {
+            params.max_speed
+        } else {
+            self.movement.run.min(self.follow.limit(params.max_speed))
+        }
+    }
+
+    pub fn set_pointer_mode(&mut self, active: bool) {
+        self.pointer_mode = active;
+        if active {
+            self.retreat = None;
+            self.dash_speed = None;
+        }
     }
 
     pub fn anchor(&self, params: &PhysicsParams) -> Point {
@@ -550,15 +563,23 @@ impl Motion {
         // Config reload may replace params directly rather than calling set_scale.
         self.rescale(scale);
         let previous = self.pos;
-        let turn_limit = self.turn_limit(params);
+        let turn_limit = if self.pointer_mode {
+            None
+        } else {
+            self.turn_limit(params)
+        };
         let previous_vel = self.velocity.floor(scale);
         let input_vel = velocity.floor(scale);
-        let retreating = self.resting() && !action.is_striking();
-        let limit = self.follow.limit(params.max_speed).min(if retreating {
-            self.movement.reverse
+        let retreating = !self.pointer_mode && self.resting() && !action.is_striking();
+        let limit = if self.pointer_mode {
+            self.run_limit(params)
         } else {
-            self.movement.run
-        });
+            self.follow.limit(params.max_speed).min(if retreating {
+                self.movement.reverse
+            } else {
+                self.movement.run
+            })
+        };
         if self.resting() {
             self.step_back(dt, target, action.is_striking(), limit, turn_limit);
         } else if self.frozen {

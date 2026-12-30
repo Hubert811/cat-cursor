@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cat_core::{CatWorld, GlobalInput, tr, tr_format};
+use cat_core::{CatWorld, CursorMode, GlobalInput, PointerEffects, tr, tr_format};
 use cat_render::{CatRenderer, DotStyle, SkinSource};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{info, warn};
@@ -16,6 +16,7 @@ use winit::{
 use crate::config::{AppConfig, activate_skin};
 use crate::tray::{TrayCommand, TrayController};
 
+mod cursor_guard;
 #[cfg(target_os = "windows")]
 mod layered;
 #[cfg(target_os = "macos")]
@@ -88,6 +89,10 @@ struct WinMacApp {
     last_tick: Instant,
     pacing: super::pacing::FramePacer,
     interval: Duration,
+    cursor_guard: cursor_guard::SystemCursorGuard,
+    trace_file: Option<PathBuf>,
+    trace_ticks: u32,
+    cmd_file: Option<PathBuf>,
 
     #[cfg(target_os = "macos")]
     _mac_monitor: Option<macos_native::GlobalMouseMonitor>,
@@ -119,6 +124,10 @@ impl WinMacApp {
             last_tick: Instant::now(),
             pacing: Default::default(),
             interval: Duration::ZERO,
+            cursor_guard: cursor_guard::SystemCursorGuard::new(),
+            trace_file: std::env::var_os("CAT_CURSOR_TRACE_FILE").map(PathBuf::from),
+            trace_ticks: 0,
+            cmd_file: std::env::var_os("CAT_CURSOR_CMD_FILE").map(PathBuf::from),
             #[cfg(target_os = "macos")]
             _mac_monitor: None,
         }
@@ -156,7 +165,26 @@ impl WinMacApp {
         Ok(())
     }
 
+    fn sync_pointer_mode(&mut self) {
+        let effects = PointerEffects::from_inputs(
+            self.config.display.cursor_mode,
+            self.world.show_cat,
+            self.cursor_guard.supported(),
+        );
+        self.world.set_pointer_mode(effects.mode_active);
+        self.cursor_guard.apply(effects.hide_system_cursor);
+        if let Some(tray) = &self.tray {
+            tray.set_active_cursor_mode(self.config.display.cursor_mode);
+        }
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        self.cursor_guard.tick();
+        if cursor_guard::termination_requested() {
+            self.cursor_guard.restore();
+            event_loop.exit();
+            return;
+        }
         if let Err(err) = self.sync_displays(event_loop) {
             self.retry_displays_after = Some(Instant::now() + Duration::from_secs(5));
             warn!(%err, "{}", tr!(
@@ -166,11 +194,27 @@ impl WinMacApp {
             ));
         }
         self.poll_platform_input();
-        let cmds = self
+        let mut cmds = self
             .tray
             .as_mut()
             .map(|t| t.poll_commands(&self.config, &mut self.config_path, &mut self.world))
             .unwrap_or_default();
+        if let Some(path) = &self.cmd_file
+            && let Ok(text) = std::fs::read_to_string(path)
+            && !text.trim().is_empty()
+        {
+            let _ = std::fs::remove_file(path);
+            let cmd = match text.trim() {
+                "toggle_replace" => Some(TrayCommand::ToggleReplaceCursor),
+                "toggle_cat" => Some(TrayCommand::ToggleCat),
+                "reload" => Some(TrayCommand::ReloadConfig),
+                "quit" => Some(TrayCommand::Quit),
+                _ => None,
+            };
+            if let Some(cmd) = cmd {
+                cmds.push(cmd);
+            }
+        }
         for cmd in cmds {
             match cmd {
                 TrayCommand::ToggleCat => {
@@ -178,6 +222,20 @@ impl WinMacApp {
                     if let Some(tray) = &mut self.tray {
                         tray.set_visible(self.world.show_cat);
                     }
+                    self.sync_pointer_mode();
+                }
+                TrayCommand::ToggleReplaceCursor => {
+                    let next = match self.config.display.cursor_mode {
+                        CursorMode::Follow => CursorMode::Replace,
+                        CursorMode::Replace => CursorMode::Follow,
+                    };
+                    self.config.set_cursor_mode(next, &mut self.config_path);
+                    self.sync_pointer_mode();
+                    info!(mode = ?next, "{}", tr!(
+                        "切换替换系统指针模式",
+                        "システムポインタ置き換えモードを切り替えました",
+                        "Toggled replace system pointer mode"
+                    ));
                 }
                 TrayCommand::Preview(input) => self.world.push_input(input),
                 TrayCommand::SetLanguage(language) => {
@@ -241,6 +299,33 @@ impl WinMacApp {
         self.world.step(dt);
 
         let snap = self.world.snapshot();
+        if let Some(path) = &self.trace_file {
+            self.trace_ticks += 1;
+            if self.trace_ticks % 12 == 1 {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(
+                        f,
+                        "{:.2},{:.2},{:.2},{:.2},{},{:?},{},{:?},{:.2}",
+                        snap.cursor_pos.0,
+                        snap.cursor_pos.1,
+                        snap.cat_pos.0,
+                        snap.cat_pos.1,
+                        snap.show_dot,
+                        snap.action,
+                        self.tray
+                            .as_ref()
+                            .is_some_and(|t| t.replace_cursor_checked()),
+                        snap.dot_mode,
+                        snap.dot_alpha
+                    );
+                }
+            }
+        }
         self.interval = self.pacing.interval(&self.config.display, &snap, now);
         if let Some(renderer) = self.renderer.as_mut() {
             match renderer.render(&snap, &self.dot_style, self.world.params.cat_scale) {
@@ -280,6 +365,7 @@ impl WinMacApp {
             tray.set_active_language(self.config.display.language, self.world.params.cat_scale);
             tray.sync_skin(&self.config);
         }
+        self.sync_pointer_mode();
     }
 
     fn poll_platform_input(&mut self) {
@@ -465,6 +551,7 @@ impl ApplicationHandler for WinMacApp {
             self.world.params.cat_scale,
             &self.config,
         ));
+        self.sync_pointer_mode();
         self.last_tick = Instant::now();
         info!(
             width = inner.width,
@@ -507,6 +594,12 @@ impl ApplicationHandler for WinMacApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.cursor_guard.tick();
+        if cursor_guard::termination_requested() {
+            self.cursor_guard.restore();
+            event_loop.exit();
+            return;
+        }
         let interval = self.interval;
         let mut next = self.last_tick + interval;
         let now = Instant::now();
@@ -527,6 +620,10 @@ impl ApplicationHandler for WinMacApp {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.cursor_guard.restore();
+    }
 }
 
 pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), String> {
@@ -543,6 +640,7 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), String
             "Could not create the event loop: {e}"
         )
     })?;
+    cursor_guard::install_termination_handlers();
     let mut app = WinMacApp::new(config, config_path);
     event_loop.run_app(&mut app).map_err(|e| {
         tr_format!(
