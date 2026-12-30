@@ -98,8 +98,12 @@ fn pointer_mode_respects_user_dot_mode_and_shows_always_dot_immediately_at_curso
 }
 
 #[test]
-fn pointer_mode_hugs_pointer_disables_retreat_and_never_sleeps() {
-    let mut w = CatWorld::new(PhysicsParams::default());
+fn pointer_mode_hugs_pointer_disables_retreat_and_sleeps_then_wakes_like_normal_follow() {
+    let mut w = CatWorld::new(PhysicsParams {
+        sit_after_secs: 0.8,
+        idle_sleep_secs: 1.8,
+        ..PhysicsParams::default()
+    });
     w.set_follow(FollowSettings {
         keep_distance: 120.,
         give_way_scale: 1.5,
@@ -112,25 +116,106 @@ fn pointer_mode_hugs_pointer_disables_retreat_and_never_sleeps() {
     w.set_pointer_mode(true);
     for (x, y) in [(950., 200.), (950., 700.), (400., 700.), (400., 400.)] {
         cursor(&mut w, x, y);
-        let s = tick(&mut w, 60);
+        let s = tick(&mut w, 24); // 0.4s stops stay awake and hug tightly
         assert!(
             dist(s.cat_pos, s.cursor_pos) < 110.,
-            "cat too far from pointer after stop: {s:?}"
+            "cat too far from pointer after short stop: {s:?}"
         );
         assert_eq!(s.retreat_progress, None);
+        assert!(matches!(
+            s.action,
+            CatAction::Idle | CatAction::Walk | CatAction::Run
+        ));
     }
 
-    let s = tick(&mut w, 600);
-    assert!(!matches!(
-        s.action,
-        CatAction::Sit | CatAction::LieDown | CatAction::Sleep
-    ));
-    assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
-
-    cursor(&mut w, s.cat_pos.0, s.cat_pos.1);
-    let s = tick(&mut w, 180);
+    let mut saw_sit = false;
+    let mut saw_lie = false;
+    let mut saw_sleep = false;
+    for _ in 0..600 {
+        let a = tick(&mut w, 1).action;
+        saw_sit |= a == CatAction::Sit;
+        saw_lie |= a == CatAction::LieDown;
+        if a == CatAction::Sleep {
+            saw_sleep = true;
+            break;
+        }
+    }
+    assert!(
+        saw_sit && saw_lie && saw_sleep,
+        "expected sit -> lieDown -> sleep"
+    );
+    let s = w.snapshot();
     assert_eq!(s.retreat_progress, None);
-    assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
+    let asleep_pos = s.cat_pos;
+
+    let s = tick(&mut w, 90);
+    assert_eq!(s.action, CatAction::Sleep);
+    assert!(
+        dist(s.cat_pos, asleep_pos) < 2.,
+        "sleeping cat must stay planted: {s:?}"
+    );
+
+    cursor(&mut w, asleep_pos.0 + 30., asleep_pos.1);
+    assert_eq!(
+        w.snapshot().action,
+        CatAction::WakeUp,
+        "pointer move wakes from sleep"
+    );
+    for (x, y) in [
+        (asleep_pos.0 + 200., asleep_pos.1 + 80.),
+        (600., 500.),
+        (300., 300.),
+    ] {
+        cursor(&mut w, x, y);
+    }
+    let mut awake = false;
+    for _ in 0..180 {
+        let s = tick(&mut w, 1);
+        if matches!(s.action, CatAction::Idle | CatAction::Walk | CatAction::Run) {
+            awake = true;
+            let s = tick(&mut w, 60);
+            assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
+            assert_eq!(s.retreat_progress, None);
+            break;
+        }
+    }
+    assert!(awake, "cat never returned to active follow after wake");
+}
+
+#[test]
+fn pointer_mode_rest_wakes_on_pointer_movement_with_follow_thresholds() {
+    let mut w = CatWorld::new(PhysicsParams {
+        sit_after_secs: 0.5,
+        idle_sleep_secs: 1.2,
+        ..PhysicsParams::default()
+    });
+    w.set_pointer_mode(true);
+    cursor(&mut w, 500., 500.);
+    tick(&mut w, 45);
+    assert_eq!(w.snapshot().action, CatAction::Sit);
+
+    cursor(&mut w, 504., 500.);
+    assert_eq!(
+        w.snapshot().action,
+        CatAction::Idle,
+        "sit wakes on small pointer drift like normal follow"
+    );
+
+    tick(&mut w, 180);
+    assert_eq!(w.snapshot().action, CatAction::Sleep);
+    let cur = w.snapshot().cursor_pos;
+    cursor(&mut w, cur.0 + 2., cur.1);
+    assert_eq!(
+        w.snapshot().action,
+        CatAction::Sleep,
+        "2px jitter below sleep threshold must not wake"
+    );
+    cursor(&mut w, cur.0 + 8., cur.1);
+    assert_eq!(
+        w.snapshot().action,
+        CatAction::WakeUp,
+        "8px drift above 5px sleep threshold wakes like normal follow"
+    );
 }
 
 #[test]
