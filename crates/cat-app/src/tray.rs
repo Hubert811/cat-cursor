@@ -103,9 +103,9 @@ impl TrayItems {
 
     fn relabel(&self, language: Language, locale: Locale) {
         self.replace_cursor.set_text(locale.text(
-            "替换系统指针（猫 + 圆点）",
-            "システムポインタを置き換え（猫＋ドット）",
-            "Replace System Pointer (Cat + Dot)",
+            "实时紧贴跟随",
+            "リアルタイム追従",
+            "Real-time Tight Follow",
         ));
         self.loading
             .set_text(locale.text("加载中", "読み込み中", "Loading"));
@@ -255,8 +255,8 @@ impl TrayController {
             let _ = self.language_sub.append(item);
         }
         let _ = self.manager.tools.append_items(&[
-            &self.items.replace_cursor,
             &self.dot_sub,
+            &self.items.replace_cursor,
             &self.language_sub,
             &PredefinedMenuItem::separator(),
             &self.manager.launch,
@@ -541,10 +541,7 @@ mod tests {
         assert!(c.items.replace_cursor.is_checked());
         c.set_active_cursor_mode(CursorMode::Follow);
         assert!(!c.items.replace_cursor.is_checked());
-        assert_eq!(
-            c.items.replace_cursor.text(),
-            "Replace System Pointer (Cat + Dot)"
-        );
+        assert_eq!(c.items.replace_cursor.text(), "Real-time Tight Follow");
     }
 
     #[cfg(not(target_os = "macos"))]

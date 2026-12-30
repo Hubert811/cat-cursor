@@ -224,9 +224,6 @@ impl CatWorld {
     }
 
     pub fn set_pointer_mode(&mut self, active: bool) {
-        if active && self.dot_mode == DotMode::Always {
-            self.dot_alpha = 1.;
-        }
         if self.pointer_mode == active {
             return;
         }
@@ -1075,10 +1072,6 @@ impl CatWorld {
         } else {
             70.
         };
-        if self.pointer_mode && self.dot_mode == DotMode::Always {
-            self.dot_alpha = 1.;
-            return;
-        }
         let visible = match self.dot_mode {
             DotMode::Off => false,
             DotMode::Always => true,
@@ -1130,18 +1123,12 @@ impl CatWorld {
             wake_from_lie_down: self.wake_from_lie_down,
             action_progress: self.progress,
             total_time: self.clock as f32,
-            dot_alpha: if self.pointer_mode && self.dot_mode == DotMode::Always {
-                1.
-            } else {
-                self.dot_alpha
-            },
+            dot_alpha: self.dot_alpha,
             dot_mode: self.dot_mode,
             click_ripple: self.paws.ripples[0].map(|(pos, age, _)| (pos, age)),
             ripples: self.paws.ripples,
             show_cat: self.show_cat,
-            show_dot: self.dot_mode != DotMode::Off
-                && (self.dot_alpha > 0.01
-                    || (self.pointer_mode && self.dot_mode == DotMode::Always)),
+            show_dot: self.dot_mode != DotMode::Off && self.dot_alpha > 0.01,
             coat: self.coat,
         }
     }

@@ -65,8 +65,9 @@ fn pointer_mode_respects_user_dot_mode_and_shows_always_dot_immediately_at_curso
     assert_eq!(s.dot_mode, DotMode::Off);
 
     off.dot_mode = DotMode::Always;
-    let s = tick(&mut off, 1);
-    assert!(s.show_dot && s.dot_alpha == 1.);
+    tick(&mut off, 30);
+    let s = off.snapshot();
+    assert!(s.show_dot && s.dot_alpha > 0.99);
 
     for saved in [DotMode::Smart, DotMode::Always] {
         let mut w = CatWorld::new(PhysicsParams::default());
@@ -81,7 +82,7 @@ fn pointer_mode_respects_user_dot_mode_and_shows_always_dot_immediately_at_curso
             assert_eq!(s.dot_mode, saved);
             assert_eq!(s.cursor_pos, (x, y));
             if saved == DotMode::Always {
-                assert!(s.show_dot && s.dot_alpha == 1.);
+                assert!(s.show_dot && s.dot_alpha > 0.95);
             }
         }
 
@@ -153,7 +154,7 @@ fn pointer_mode_keeps_click_strike_and_screen_switch_and_user_follow() {
 
     w.switch_screen(1920., 1080., 500., 500.);
     let s = w.snapshot();
-    assert!(s.show_dot && s.dot_alpha == 1.);
+    assert!(s.show_dot && s.dot_alpha > 0.95);
     cursor(&mut w, 900., 800.);
     let s = tick(&mut w, 60);
     assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");

@@ -105,13 +105,12 @@ impl SystemCursorGuard {
     }
 
     pub fn restore(&mut self) {
-        if !self.hidden {
-            return;
-        }
         #[cfg(target_os = "macos")]
         macos_cursor::show();
         #[cfg(target_os = "windows")]
-        windows_restore_system_cursors();
+        if self.hidden {
+            windows_restore_system_cursors();
+        }
         self.hidden = false;
     }
 }
@@ -252,18 +251,18 @@ mod macos_cursor {
         }
         let Some(api) = api() else { return };
         unsafe {
-            let display = (api.main_display)();
-            let mut n = 0;
-            while (api.is_visible)() == 0 && n < 500 {
-                (api.show)(display);
-                n += 1;
-            }
             (api.set_prop)(
                 api.cid,
                 api.cid,
                 api.key as *const c_void,
                 api.kfalse as *const c_void,
             );
+            let display = (api.main_display)();
+            let mut n = 0;
+            while (api.is_visible)() == 0 && n < 500 {
+                (api.show)(display);
+                n += 1;
+            }
         }
     }
 }
