@@ -114,7 +114,7 @@ fn pointer_mode_hugs_pointer_disables_retreat_and_never_sleeps() {
         cursor(&mut w, x, y);
         let s = tick(&mut w, 60);
         assert!(
-            dist(s.cat_pos, s.cursor_pos) < 150.,
+            dist(s.cat_pos, s.cursor_pos) < 110.,
             "cat too far from pointer after stop: {s:?}"
         );
         assert_eq!(s.retreat_progress, None);
@@ -125,12 +125,12 @@ fn pointer_mode_hugs_pointer_disables_retreat_and_never_sleeps() {
         s.action,
         CatAction::Sit | CatAction::LieDown | CatAction::Sleep
     ));
-    assert!(dist(s.cat_pos, s.cursor_pos) < 150., "{s:?}");
+    assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
 
     cursor(&mut w, s.cat_pos.0, s.cat_pos.1);
     let s = tick(&mut w, 180);
     assert_eq!(s.retreat_progress, None);
-    assert!(dist(s.cat_pos, s.cursor_pos) < 150., "{s:?}");
+    assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn pointer_mode_keeps_click_strike_and_screen_switch_and_user_follow() {
     assert!(s.show_dot && s.dot_alpha > 0.95);
     cursor(&mut w, 900., 800.);
     let s = tick(&mut w, 60);
-    assert!(dist(s.cat_pos, s.cursor_pos) < 150., "{s:?}");
+    assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
 
     w.set_follow(FollowSettings {
         speed: 180.,
@@ -172,4 +172,51 @@ fn pointer_mode_keeps_click_strike_and_screen_switch_and_user_follow() {
         s.dot_mode == DotMode::Off && !s.show_dot && dist(s.cat_pos, s.cursor_pos) > 120.,
         "leaving pointer mode should keep user dot_mode and restore keep_distance: {s:?}"
     );
+}
+
+#[test]
+fn pointer_mode_rotates_counterclockwise_on_body_overlap_and_restores_tight_follow() {
+    let mut w = CatWorld::new(PhysicsParams::default());
+    w.dot_mode = DotMode::Always;
+    w.set_pointer_mode(true);
+    cursor(&mut w, 600., 500.);
+    tick(&mut w, 120);
+    let (cx, cy) = w.snapshot().cat_pos;
+
+    cursor(&mut w, cx, cy - 50.);
+    let start_yaw = w.snapshot().yaw;
+    let mut prev_yaw = start_yaw;
+    let mut unwrapped = start_yaw;
+    for _ in 0..120 {
+        let s = tick(&mut w, 1);
+        unwrapped += (s.yaw - prev_yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        prev_yaw = s.yaw;
+        assert_ne!(s.action, CatAction::Sleep);
+    }
+    assert!(
+        (unwrapped - start_yaw) < -2.0,
+        "expected counterclockwise yaw rotation while dot overlaps cat body, got {:.1} deg",
+        (unwrapped - start_yaw).to_degrees()
+    );
+
+    let yaw_a = w.snapshot().yaw;
+    tick(&mut w, 180);
+    let yaw_b = w.snapshot().yaw;
+    let drift = (yaw_b - yaw_a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    assert!(
+        drift.abs() < 0.2,
+        "cat should settle after avoiding dot, drift={drift}"
+    );
+    assert_eq!(w.snapshot().dot_mode, DotMode::Always);
+    assert!(w.snapshot().show_dot);
+
+    cursor(&mut w, 1150., 820.);
+    let s = tick(&mut w, 90);
+    assert!(
+        dist(s.cat_pos, s.cursor_pos) < 110.,
+        "after dot leaves body, cat must resume original tight follow: {s:?}"
+    );
+    assert_eq!(s.retreat_progress, None);
 }
