@@ -14,8 +14,8 @@ use crate::{skins::Result, workshop};
 use semver::Version;
 use serde::Deserialize;
 
-const LATEST: &str = "https://api.github.com/repos/enorsona/cat-cursor/releases/latest";
-const DOWNLOAD: &str = "https://github.com/enorsona/cat-cursor/releases/download";
+const LATEST: &str = "https://api.github.com/repos/Hubert811/cat-cursor/releases/latest";
+const DOWNLOAD: &str = "https://github.com/Hubert811/cat-cursor/releases/download";
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 // A second check in the same session must not undo an already staged update.
@@ -267,10 +267,13 @@ fn replace(destination: &Path, data: &[u8]) -> Result<()> {
 }
 
 pub fn check(install: bool) -> Result<Option<String>> {
+    check_with_version(install, &Version::parse(env!("CARGO_PKG_VERSION"))?)
+}
+
+fn check_with_version(install: bool, current: &Version) -> Result<Option<String>> {
     let release: Release = serde_json::from_slice(&workshop::release(LATEST, 1024 * 1024)?)?;
     let mut staged = STAGED.lock().map_err(|_| "Update interrupted")?;
-    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let Some(version) = release.newer_than(staged.as_ref().unwrap_or(&current))? else {
+    let Some(version) = release.newer_than(staged.as_ref().unwrap_or(current))? else {
         return Ok(None);
     };
     let target = Target::current()?;
@@ -409,6 +412,48 @@ mod tests {
     }
 
     #[test]
+    fn updates_only_come_from_the_fork_repository() {
+        assert_eq!(
+            LATEST,
+            "https://api.github.com/repos/Hubert811/cat-cursor/releases/latest"
+        );
+        assert_eq!(
+            DOWNLOAD,
+            "https://github.com/Hubert811/cat-cursor/releases/download"
+        );
+        let bytes = tarball(&["cat-cursor"]);
+        let mut release = mock_release(&bytes);
+        assert!(release.asset(Target::Linux).is_ok());
+        release.assets[0].browser_download_url =
+            "https://github.com/enorsona/cat-cursor/releases/download/v1.2.3/cat-cursor-v1.2.3-linux-x86_64.tar.gz"
+                .into();
+        assert!(release.asset(Target::Linux).is_err());
+
+        let name = "cat-cursor-v1.2.3-macos-arm64.dmg";
+        let dmg = Asset {
+            state: "uploaded".into(),
+            browser_download_url: format!("{DOWNLOAD}/v1.2.3/{name}"),
+            name: name.to_owned(),
+            size: 1024,
+            digest: Some(format!("sha256:{}", "0".repeat(64))),
+        };
+        let mut release = Release {
+            tag_name: "v1.2.3".into(),
+            draft: false,
+            prerelease: false,
+            assets: vec![dmg],
+        };
+        let app = Path::new("/Applications/Custom Cursor.app/Contents/MacOS/cat-cursor");
+        assert_eq!(
+            release.asset_for(Target::Mac, app).unwrap().name,
+            name.to_string()
+        );
+        release.assets[0].browser_download_url =
+            format!("https://github.com/enorsona/cat-cursor/releases/download/v1.2.3/{name}");
+        assert!(release.asset_for(Target::Mac, app).is_err());
+    }
+
+    #[test]
     fn archives_cannot_supply_paths_or_duplicate_binaries() {
         for names in [
             vec!["cat-cursor", "subdir/other"],
@@ -443,5 +488,132 @@ mod tests {
             assert!(replace(&dst, b"invalid Mach-O").is_err());
             assert_eq!(fs::metadata(&dst).unwrap().len(), data.len() as u64);
         }
+    }
+
+    #[test]
+    #[ignore = "requires network; downloads the real release DMG into an isolated temp app"]
+    fn real_latest_release_updates_an_isolated_adhoc_app() {
+        if std::env::var_os("CC_TEST_UPDATE_HOME").is_some() {
+            let child_exe = std::env::current_exe().unwrap();
+            assert!(Target::Mac.bundle(&child_exe).is_some(), "{child_exe:?}");
+            let found = check_with_version(true, &Version::new(0, 6, 0)).unwrap();
+            assert_eq!(found.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+            assert_eq!(
+                check_with_version(true, &Version::new(0, 6, 0)).unwrap(),
+                None
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("volume");
+        fs::create_dir(&mount).unwrap();
+        let asset_dir = dir.path().join("assets");
+        fs::create_dir(&asset_dir).unwrap();
+        let release: Release = serde_json::from_slice(
+            &workshop::release(LATEST, 1024 * 1024).expect("fetch latest release"),
+        )
+        .unwrap();
+        assert_eq!(
+            release.tag_name,
+            format!("v{}", env!("CARGO_PKG_VERSION")),
+            "test expects the workspace version to be the latest release"
+        );
+        let app_exe_for_dmg =
+            Path::new("/Applications/Custom Cursor.app/Contents/MacOS/cat-cursor");
+        let dmg_asset = release.asset_for(Target::Mac, app_exe_for_dmg).unwrap();
+        let dmg_bytes = workshop::release(&dmg_asset.browser_download_url, dmg_asset.size).unwrap();
+        dmg_asset.verify(&dmg_bytes).unwrap();
+        let dmg_path = asset_dir.join(&dmg_asset.name);
+        fs::write(&dmg_path, &dmg_bytes).unwrap();
+
+        let status = std::process::Command::new("/usr/bin/hdiutil")
+            .args([
+                "attach",
+                "-readonly",
+                "-quiet",
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+            ])
+            .arg(&mount)
+            .arg(&dmg_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let app = dir.path().join("Custom Cursor.app");
+        let status = std::process::Command::new("/usr/bin/ditto")
+            .arg(mount.join("Custom Cursor.app"))
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _ = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(&mount)
+            .status();
+
+        let exe_in_app = app.join("Contents/MacOS/cat-cursor");
+        fs::copy(std::env::current_exe().unwrap(), &exe_in_app).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "wang.neko-tail.cc",
+            ])
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let output = std::process::Command::new(&exe_in_app)
+            .args([
+                "update::tests::real_latest_release_updates_an_isolated_adhoc_app",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CC_TEST_UPDATE_HOME", &home)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child update failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        let swapped_version = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "CCVersion", "raw", "-o", "-"])
+            .arg(app.join("Contents/Info.plist"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&swapped_version.stdout).trim(),
+            env!("CARGO_PKG_VERSION")
+        );
+        let check_after = std::process::Command::new(&exe_in_app)
+            .arg("--check-update")
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            check_after.status.success(),
+            "check-update after swap failed: {}",
+            String::from_utf8_lossy(&check_after.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&check_after.stdout).trim(),
+            format!("CC {} is current", env!("CARGO_PKG_VERSION"))
+        );
+        println!(
+            "after swap: {}",
+            String::from_utf8_lossy(&check_after.stdout).trim()
+        );
     }
 }
