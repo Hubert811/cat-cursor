@@ -88,91 +88,62 @@ fn shaoye_leaves_room_while_approaching_a_click_and_after_a_short_backstep() {
 }
 
 #[test]
-fn pointer_mode_rotates_counterclockwise_when_dot_lands_on_cat() {
-    const W: usize = 1200;
-    const H: usize = 1000;
-    let mut pixels = vec![0; W * H * 4];
-    let mut render = SoftwareRenderer::new(SkinSource::ProceduralVector);
-
-    let min_gap = |pixels: &[u8], pose: &cat_core::RenderState| {
-        let (x, y) = pose.cursor_pos;
-        let mut gap = f32::INFINITY;
-        for row in (y as usize).saturating_sub(180)..((y as usize + 180).min(H)) {
-            for col in (x as usize).saturating_sub(180)..((x as usize + 180).min(W)) {
-                if pixels[(row * W + col) * 4 + 3] > 160 {
-                    gap = gap.min((row as f32 + 0.5 - y).hypot(col as f32 + 0.5 - x));
-                }
-            }
-        }
-        gap
+fn pointer_mode_turns_to_fixed_face_angle_after_stillness_and_settles() {
+    let wrap = |a: f32| {
+        (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
     };
+    let front = 3. * std::f32::consts::FRAC_PI_4;
+    let left = std::f32::consts::FRAC_PI_2 + 7. * std::f32::consts::PI / 20.;
 
     for scale in [0.6, 1.0, 1.6] {
-        for deg in [225u32, 250, 270, 290, 315] {
-            for r in [0., 35., 65.] {
-                let mut w = CatWorld::new(Default::default());
-                w.dot_mode = cat_core::DotMode::Always;
-                w.set_scale(scale);
-                w.set_pointer_mode(true);
-                w.switch_screen(W as f32, H as f32, 600., 500.);
-                for _ in 0..60 {
-                    w.step(1. / 60.);
-                }
-                let (cx, cy) = w.snapshot().cat_pos;
-                let rad = (deg as f32).to_radians();
-                w.push_input(cat_core::GlobalInput::PointerMove {
-                    x: cx + rad.cos() * r * scale,
-                    y: cy + rad.sin() * r * scale,
-                });
-                let start_yaw = w.snapshot().yaw;
-                let mut prev_yaw = start_yaw;
-                let mut unwrapped = start_yaw;
-                for _ in 0..300 {
-                    w.step(1. / 60.);
-                    let yaw = w.snapshot().yaw;
-                    unwrapped += (yaw - prev_yaw + std::f32::consts::PI)
-                        .rem_euclid(std::f32::consts::TAU)
-                        - std::f32::consts::PI;
-                    prev_yaw = yaw;
-                }
-                let ccw_deg = (unwrapped - start_yaw).to_degrees();
-                assert!(
-                    ccw_deg < -30.,
-                    "dot on cat (scale {scale} deg {deg} r {r}) must turn cat counterclockwise, got {ccw_deg:.1} deg"
-                );
-
-                let yaw_before = w.snapshot().yaw;
-                let mut clear_gaps = Vec::new();
-                for f in 0..120 {
-                    w.step(1. / 60.);
-                    if f == 59 || f == 119 {
-                        let mut pose = w.snapshot();
-                        pose.show_dot = false;
-                        pose.ripples = [None; 4];
-                        pose.click_ripple = None;
-                        render.render(
-                            &mut pixels,
-                            (W as u32, H as u32),
-                            1.,
-                            &pose,
-                            &DotStyle::default(),
-                            scale,
-                        );
-                        clear_gaps.push(min_gap(&pixels, &pose));
-                    }
-                }
-                let yaw_after = w.snapshot().yaw;
-                let yaw_drift = ((yaw_after - yaw_before + std::f32::consts::PI)
-                    .rem_euclid(std::f32::consts::TAU)
-                    - std::f32::consts::PI)
-                    .to_degrees()
-                    .abs();
-                let min_clear = clear_gaps[0].min(clear_gaps[1]);
-                assert!(
-                    yaw_drift < 5. && min_clear >= 5.,
-                    "avoidance must settle clear of fur: scale {scale} deg {deg} r {r} yaw_drift {yaw_drift:.1} gap {min_clear:.1}"
-                );
+        for deg in [0u32, 90, 180, 270] {
+            let mut w = CatWorld::new(Default::default());
+            w.dot_mode = cat_core::DotMode::Always;
+            w.set_scale(scale);
+            w.set_pointer_mode(true);
+            w.switch_screen(1600., 1200., 800., 600.);
+            w.push_input(cat_core::GlobalInput::PointerMove { x: 800., y: 600. });
+            for _ in 0..90 {
+                w.step(1. / 60.);
             }
+
+            let rad = (deg as f32).to_radians();
+            w.push_input(cat_core::GlobalInput::PointerMove {
+                x: 800. + rad.cos() * 55. * scale,
+                y: 600. + rad.sin() * 45. * scale,
+            });
+            for _ in 0..180 {
+                w.step(1. / 60.);
+            }
+            let settled_yaw = w.snapshot().yaw;
+            let nearest_fixed = if wrap(front - settled_yaw).abs() < wrap(left - settled_yaw).abs()
+            {
+                front
+            } else {
+                left
+            };
+            assert!(
+                wrap(nearest_fixed - settled_yaw).abs() < 0.08,
+                "scale {scale} deg {deg}: expected fixed face angle {nearest_fixed}, got {settled_yaw}"
+            );
+
+            for _ in 0..120 {
+                w.step(1. / 60.);
+            }
+            let final_state = w.snapshot();
+            assert!(
+                wrap(final_state.yaw - settled_yaw).abs() < 0.02,
+                "scale {scale} deg {deg}: yaw must stop at the fixed angle, drift {}",
+                wrap(final_state.yaw - settled_yaw)
+            );
+            let (dx, dy) = (
+                final_state.cat_pos.0 - final_state.cursor_pos.0,
+                final_state.cat_pos.1 - final_state.cursor_pos.1,
+            );
+            assert!(
+                dx.hypot(dy) < 110.,
+                "scale {scale} deg {deg}: cat too far from cursor after turn: {final_state:?}"
+            );
         }
     }
 }

@@ -93,11 +93,6 @@ impl PhysicsParams {
 // The ground origin lies between the paws. At 1x the projected head, ears
 // and mane rise well above that plane, particularly when looking north.
 const FACE_RESERVE: f32 = 62.;
-// Upright body footprint relative to the ground anchor (between the paws) at 1x.
-const POINTER_BODY_CENTER_Y: f32 = -46.;
-const POINTER_BODY_RADIUS_X: f32 = 56.;
-const POINTER_BODY_RADIUS_Y: f32 = 58.;
-const POINTER_AVOID_LEAD: f32 = 0.4;
 const HEAD_RISE: f32 = 54.;
 // Model units beyond the toe for the widest two-paw impact marks.
 const PAW_FLASH: f32 = 30.;
@@ -211,8 +206,6 @@ pub(crate) struct Motion {
     pub movement: MovementProfile,
     pub follow: FollowSettings,
     pub pointer_mode: bool,
-    ccw_avoid: bool,
-    ccw_time: f32,
     pub turn_radius: Option<f32>,
     pub mode: MovementMode,
     pub phase: f32,
@@ -252,7 +245,6 @@ impl Motion {
             self.retreat = None;
             self.dash_speed = None;
         }
-        self.ccw_avoid = false;
     }
 
     pub fn anchor(&self, params: &PhysicsParams) -> Point {
@@ -384,6 +376,26 @@ impl Motion {
             .max(self.movement.slow)
             .min(self.run_limit(params));
         Some((speed / radius).min(17.))
+    }
+
+    /// Circle the hotspot towards a readable front three-quarter view.
+    pub fn face_viewer(&mut self, target: Point, scale: f32) {
+        let facing = self.yaw - FRAC_PI_2;
+        let preferred = if (0.5..1.35).contains(&facing) {
+            self.yaw
+        } else {
+            let left = FRAC_PI_2 + 7. * PI / 20.;
+            let front = 3. * FRAC_PI_4;
+            if wrap(left - self.yaw).abs() < wrap(front - self.yaw).abs() {
+                left
+            } else {
+                front
+            }
+        };
+        let best = self.edge_heading(target, scale, preferred);
+        if wrap(best - self.yaw).abs() > 0.25 {
+            self.turn = Some((best, 95. / PAW_REACH));
+        }
     }
 
     pub fn roll_turn(&mut self) {
@@ -588,9 +600,6 @@ impl Motion {
                 self.movement.run
             })
         };
-        if self.resting() || self.frozen {
-            self.ccw_avoid = false;
-        }
         if self.resting() {
             self.step_back(dt, target, action.is_striking(), limit, turn_limit);
         } else if self.frozen {
@@ -602,14 +611,7 @@ impl Motion {
             let steps = (dt / 0.006).ceil().max(1.) as u32;
             for i in 1..=steps {
                 let goal = self.aim + (target - self.aim) * (i as f32 / steps as f32);
-                self.follow_step(
-                    dt / steps as f32,
-                    params,
-                    goal,
-                    input_vel,
-                    turn_limit,
-                    cursor,
-                );
+                self.follow_step(dt / steps as f32, params, goal, input_vel, turn_limit);
             }
         }
         if let Some(cursor) = cursor {
@@ -721,14 +723,6 @@ impl Motion {
         }
     }
 
-    fn pointer_on_body_margin(&self, cursor: Point, scale: f32, margin: f32) -> bool {
-        let size = scale / MODEL_SCALE * margin;
-        let dx = (cursor.0 - self.pos.0) / (POINTER_BODY_RADIUS_X * size);
-        let dy = (cursor.1 - (self.pos.1 + POINTER_BODY_CENTER_Y * size))
-            / (POINTER_BODY_RADIUS_Y * size);
-        dx * dx + dy * dy < 1.
-    }
-
     fn follow_step(
         &mut self,
         dt: f32,
@@ -736,27 +730,8 @@ impl Motion {
         target: Point,
         velocity: Point,
         turn_limit: Option<f32>,
-        cursor: Option<Point>,
     ) {
         let scale = params.scale();
-        if !self.pointer_mode {
-            self.ccw_avoid = false;
-        } else if self.ccw_avoid {
-            self.ccw_time += dt;
-            let clear = cursor.is_none_or(|c| {
-                !self.pointer_on_body_margin(c, scale, 1.35)
-                    || (!self.pointer_on_body_margin(c, scale, 1.15)
-                        && wrap((c - self.pos).floor(scale).angle() - self.yaw).abs() < 0.4)
-            });
-            if clear && self.ccw_time > 0.2 {
-                self.ccw_avoid = false;
-            }
-        } else {
-            self.ccw_avoid = cursor.is_some_and(|c| self.pointer_on_body_margin(c, scale, 1.));
-            if self.ccw_avoid {
-                self.ccw_time = 0.;
-            }
-        }
         let error = (target - self.pos).floor(scale);
         let distance = error.len();
         let pace = velocity.0.hypot(velocity.1 * 0.544);
@@ -784,11 +759,7 @@ impl Motion {
             self.desired_yaw = predicted.angle();
         }
 
-        if self.ccw_avoid {
-            self.turn = None;
-            self.reversing = false;
-            self.desired_yaw = wrap(self.yaw - POINTER_AVOID_LEAD);
-        } else if self.turn.is_none() {
+        if self.turn.is_none() {
             self.desired_yaw = self.edge_heading(target, scale, self.desired_yaw);
         }
         let mut delta = wrap(self.desired_yaw - self.yaw);

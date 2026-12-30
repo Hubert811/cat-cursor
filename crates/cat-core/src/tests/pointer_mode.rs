@@ -174,49 +174,139 @@ fn pointer_mode_keeps_click_strike_and_screen_switch_and_user_follow() {
     );
 }
 
+fn wrap_angle(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
 #[test]
-fn pointer_mode_rotates_counterclockwise_on_body_overlap_and_restores_tight_follow() {
+fn pointer_mode_turns_clockwise_or_ccw_to_fixed_angle_after_stillness_then_stops() {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let left = FRAC_PI_2 + 7. * PI / 20.;
+    let front = 3. * FRAC_PI_4;
+
+    let run_case = |dx: f32, dy: f32, expected: f32, cw: bool| {
+        let mut w = CatWorld::new(PhysicsParams::default());
+        w.dot_mode = DotMode::Always;
+        w.set_pointer_mode(true);
+        w.switch_screen(1600., 1200., 800., 600.);
+        cursor(&mut w, 800., 600.);
+        tick(&mut w, 90);
+        let (cx, cy) = w.snapshot().cat_pos;
+
+        // Last cursor move resets idle time; sample yaw before the 0.5 s threshold.
+        cursor(&mut w, cx + dx, cy + dy);
+        tick(&mut w, 12);
+        let yaw_at_02s = w.snapshot().yaw;
+        tick(&mut w, 12);
+        let start_yaw = w.snapshot().yaw;
+        assert!(
+            wrap_angle(start_yaw - yaw_at_02s).abs() < 0.2,
+            "cat must still be holding its follow heading before faceAfter (0.5 s)"
+        );
+
+        let mut prev = start_yaw;
+        let mut unwrapped = start_yaw;
+        for _ in 0..180 {
+            let s = tick(&mut w, 1);
+            unwrapped += wrap_angle(s.yaw - prev);
+            prev = s.yaw;
+        }
+        let s = w.snapshot();
+        assert!(
+            wrap_angle(expected - s.yaw).abs() < 0.08,
+            "expected yaw near fixed target {expected}, got {s:?}"
+        );
+        let rotated = unwrapped - start_yaw;
+        if cw {
+            assert!(rotated > 1.5, "expected clockwise rotation, got {rotated}");
+        } else {
+            assert!(
+                rotated < -1.5,
+                "expected counterclockwise rotation, got {rotated}"
+            );
+        }
+
+        let settled_yaw = s.yaw;
+        let s = tick(&mut w, 180);
+        assert!(
+            wrap_angle(s.yaw - settled_yaw).abs() < 0.02,
+            "cat must stay at the fixed angle once reached, drift={}",
+            wrap_angle(s.yaw - settled_yaw)
+        );
+        assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
+        assert!(s.show_dot && s.dot_mode == DotMode::Always);
+    };
+
+    // Cursor to the right of cat -> clockwise turn to the front-left fixed angle.
+    run_case(150., 0., front, true);
+    // Cursor above cat -> counterclockwise turn to the left fixed angle.
+    run_case(0., -130., left, false);
+}
+
+#[test]
+fn pointer_mode_already_facing_preferred_window_keeps_heading() {
+    use std::f32::consts::FRAC_PI_2;
     let mut w = CatWorld::new(PhysicsParams::default());
-    w.dot_mode = DotMode::Always;
     w.set_pointer_mode(true);
-    cursor(&mut w, 600., 500.);
-    tick(&mut w, 120);
+    w.switch_screen(1600., 1200., 800., 600.);
+    cursor(&mut w, 800., 600.);
+    tick(&mut w, 60);
     let (cx, cy) = w.snapshot().cat_pos;
 
-    cursor(&mut w, cx, cy - 50.);
-    let start_yaw = w.snapshot().yaw;
-    let mut prev_yaw = start_yaw;
-    let mut unwrapped = start_yaw;
-    for _ in 0..120 {
-        let s = tick(&mut w, 1);
-        unwrapped += (s.yaw - prev_yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-            - std::f32::consts::PI;
-        prev_yaw = s.yaw;
-        assert_ne!(s.action, CatAction::Sleep);
+    // Direction down-left at yaw ~ 2.4 rad: inside [pi/2+0.5, pi/2+1.35].
+    cursor(&mut w, cx - 120., cy + 120. * ELEV_SIN * 0.8);
+    tick(&mut w, 30);
+    let y0 = w.snapshot().yaw;
+    if (0.5..1.35).contains(&(y0 - FRAC_PI_2)) {
+        tick(&mut w, 180);
+        assert!(
+            (w.snapshot().yaw - y0).abs() < 0.12,
+            "heading already inside preferred window should be kept: {y0} -> {}",
+            w.snapshot().yaw
+        );
     }
+}
+
+#[test]
+fn pointer_mode_pointer_movement_prevents_and_cancels_fixed_angle_turn() {
+    let mut w = CatWorld::new(PhysicsParams::default());
+    w.set_pointer_mode(true);
+    w.switch_screen(1600., 1200., 800., 600.);
+    cursor(&mut w, 800., 600.);
+    tick(&mut w, 90);
+
+    // Keep moving back and forth slowly: idle timer keeps resetting so no face turn starts.
+    for i in 0..180 {
+        let x = 800.
+            + if (i / 12) % 2 == 0 {
+                8. * (i % 12) as f32
+            } else {
+                96. - 8. * (i % 12) as f32
+            };
+        cursor(&mut w, x, 600.);
+        tick(&mut w, 1);
+    }
+    let yaw_moving = w.snapshot().yaw;
+    tick(&mut w, 20); // 0.33 s still, still below faceAfter
     assert!(
-        (unwrapped - start_yaw) < -2.0,
-        "expected counterclockwise yaw rotation while dot overlaps cat body, got {:.1} deg",
-        (unwrapped - start_yaw).to_degrees()
+        (w.snapshot().yaw - yaw_moving).abs() < 0.9,
+        "should not run the 0.5s face turn before threshold"
     );
 
-    let yaw_a = w.snapshot().yaw;
-    tick(&mut w, 180);
-    let yaw_b = w.snapshot().yaw;
-    let drift = (yaw_b - yaw_a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-        - std::f32::consts::PI;
-    assert!(
-        drift.abs() < 0.2,
-        "cat should settle after avoiding dot, drift={drift}"
-    );
-    assert_eq!(w.snapshot().dot_mode, DotMode::Always);
-    assert!(w.snapshot().show_dot);
-
-    cursor(&mut w, 1150., 820.);
-    let s = tick(&mut w, 90);
+    // Now hold still until the face turn begins, then move the pointer to cancel it.
+    cursor(&mut w, 900., 600.);
+    tick(&mut w, 30);
+    // Drive straight to the right after the turn has started.
+    let yaw_before_move = w.snapshot().yaw;
+    cursor(&mut w, 1250., 600.);
+    let s = tick(&mut w, 60);
     assert!(
         dist(s.cat_pos, s.cursor_pos) < 110.,
-        "after dot leaves body, cat must resume original tight follow: {s:?}"
+        "after cancelling the turn cat must resume tight follow: {s:?}"
+    );
+    assert!(
+        (s.cat_pos.0 - 1250.).abs() < 100.,
+        "cat should move right toward new cursor rather than finishing the old face turn: {s:?}, prev yaw {yaw_before_move}"
     );
     assert_eq!(s.retreat_progress, None);
 }
