@@ -17,6 +17,7 @@ pub enum TrayCommand {
     SetDotMode(DotMode),
     SetCoat(CatCoat),
     SetScale(f32),
+    SetTurnSpeed(f32),
     SetLanguage(Language),
     Preview(GlobalInput),
     ReloadConfig,
@@ -59,6 +60,36 @@ impl ScaleChoices {
 
 // Keep the native handles through language changes. Labels can be translated
 // without detaching the menu or invalidating events queued under an old ID.
+struct TurnSpeedChoices(Vec<(f32, CheckMenuItem)>);
+
+impl TurnSpeedChoices {
+    fn new() -> Self {
+        let items = [50, 100, 150, 200, 300, 400]
+            .into_iter()
+            .map(|percent| {
+                let item = CheckMenuItem::new(format!("{percent}%"), true, false, None);
+                (percent as f32 / 100.0, item)
+            })
+            .collect();
+        Self(items)
+    }
+
+    fn select(&self, active: f32, locale: Locale) -> String {
+        let nearest = self
+            .0
+            .iter()
+            .min_by(|(a, _), (b, _)| (a - active).abs().total_cmp(&(b - active).abs()))
+            .map(|(value, _)| *value)
+            .unwrap_or(1.0);
+        check_active(&self.0, nearest);
+        let percent = (active * 100.).round();
+        format!(
+            "{} · {percent}%",
+            locale.text("旋转速度", "回転速度", "Turn Speed")
+        )
+    }
+}
+
 struct TrayItems {
     replace_cursor: CheckMenuItem,
     toggle_cat: MenuItem,
@@ -70,6 +101,7 @@ struct TrayItems {
     dots: Vec<(DotMode, CheckMenuItem)>,
     languages: Vec<(Language, CheckMenuItem)>,
     scales: ScaleChoices,
+    turn_speeds: TurnSpeedChoices,
 }
 
 impl TrayItems {
@@ -98,6 +130,7 @@ impl TrayItems {
             dots: choices([DotMode::Off, DotMode::Smart, DotMode::Always], dot),
             languages: choices(Language::ALL, Language::Auto),
             scales: ScaleChoices::new(),
+            turn_speeds: TurnSpeedChoices::new(),
         }
     }
 
@@ -157,6 +190,7 @@ impl TrayItems {
                 .map(TrayCommand::SetScale)
                 .or_else(|| choice_by_id(&self.coats, id).map(TrayCommand::SetCoat))
                 .or_else(|| choice_by_id(&self.dots, id).map(TrayCommand::SetDotMode))
+                .or_else(|| choice_by_id(&self.turn_speeds.0, id).map(TrayCommand::SetTurnSpeed))
                 .or_else(|| choice_by_id(&self.languages, id).map(TrayCommand::SetLanguage))
         }
     }
@@ -167,9 +201,11 @@ pub struct TrayController {
     manager: manager::Manager,
     items: TrayItems,
     scale_sub: Submenu,
+    turn_speed_sub: Submenu,
     dot_sub: Submenu,
     language_sub: Submenu,
     visible: bool,
+    current_turn_speed: std::cell::Cell<f32>,
 }
 
 fn tooltip(locale: Locale) -> &'static str {
@@ -192,12 +228,15 @@ impl TrayController {
             manager: manager::Manager::new(),
             items: TrayItems::new(initial_coat, initial_dot_mode),
             scale_sub: Submenu::new("", true),
+            turn_speed_sub: Submenu::new("", true),
             dot_sub: Submenu::new("", true),
             language_sub: Submenu::new("", true),
             visible: config.display.show_cat,
+            current_turn_speed: std::cell::Cell::new(config.cat.turn_speed),
         };
         controller.set_active_language(config.display.language, initial_scale);
         controller.set_active_cursor_mode(config.display.cursor_mode);
+        controller.set_active_turn_speed(config.cat.turn_speed);
         controller.sync_skin(config);
         controller
     }
@@ -248,6 +287,9 @@ impl TrayController {
         for (_, item) in &self.items.scales.0 {
             let _ = self.scale_sub.append(item);
         }
+        for (_, item) in &self.items.turn_speeds.0 {
+            let _ = self.turn_speed_sub.append(item);
+        }
         for (_, item) in &self.items.dots {
             let _ = self.dot_sub.append(item);
         }
@@ -257,6 +299,7 @@ impl TrayController {
         let _ = self.manager.tools.append_items(&[
             &self.dot_sub,
             &self.items.replace_cursor,
+            &self.turn_speed_sub,
             &self.language_sub,
             &PredefinedMenuItem::separator(),
             &self.manager.launch,
@@ -293,6 +336,7 @@ impl TrayController {
         self.language_sub
             .set_text(locale.text("语言 / Language", "言語 / Language", "Language"));
         self.set_active_scale(scale);
+        self.set_active_turn_speed(self.current_turn_speed.get());
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(tooltip(locale)));
         }
@@ -331,6 +375,12 @@ impl TrayController {
     pub fn set_active_scale(&self, active: f32) {
         self.scale_sub
             .set_text(self.items.scales.select(active, current_locale()));
+    }
+
+    pub fn set_active_turn_speed(&self, active: f32) {
+        self.current_turn_speed.set(active);
+        self.turn_speed_sub
+            .set_text(self.items.turn_speeds.select(active, current_locale()));
     }
 
     pub fn sync_skin(&mut self, config: &AppConfig) {
@@ -542,6 +592,50 @@ mod tests {
         c.set_active_cursor_mode(CursorMode::Follow);
         assert!(!c.items.replace_cursor.is_checked());
         assert_eq!(c.items.replace_cursor.text(), "Real-time Tight Follow");
+    }
+
+    #[test]
+    fn turn_speed_presets_check_nearest_and_label_percent() {
+        let speeds = TurnSpeedChoices::new();
+        for locale in [Locale::Zh, Locale::Ja, Locale::En] {
+            assert!(speeds.select(3.0, locale).contains("300%"));
+            assert_eq!(
+                speeds
+                    .0
+                    .iter()
+                    .filter(|(_, item)| item.is_checked())
+                    .count(),
+                1
+            );
+        }
+        speeds.select(1.0, Locale::Zh);
+        assert!(
+            speeds
+                .0
+                .iter()
+                .any(|(v, item)| *v == 1.0 && item.is_checked())
+        );
+        assert_eq!(speeds.select(0.25, Locale::En), "Turn Speed · 25%");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn turn_speed_item_lives_in_settings_and_maps_to_command() {
+        let (c, _root) = menus(&AppConfig::default());
+        let item = c
+            .manager
+            .tools
+            .items()
+            .into_iter()
+            .find(|row| row.id() == c.turn_speed_sub.id());
+        assert!(item.is_some(), "turn speed submenu must live in Settings");
+        let target = c.items.turn_speeds.0[3].1.id().clone();
+        assert_eq!(
+            c.items.command(&target),
+            Some(TrayCommand::SetTurnSpeed(2.0))
+        );
+        c.set_active_turn_speed(3.0);
+        assert_eq!(c.turn_speed_sub.text(), "旋转速度 · 300%");
     }
 
     #[cfg(not(target_os = "macos"))]

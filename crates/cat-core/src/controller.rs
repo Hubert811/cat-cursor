@@ -801,6 +801,17 @@ impl CatWorld {
         match self.action {
             Idle | Walk | Run => {
                 self.progress = self.progress.fract();
+                if self.paws.drag_origin.is_none()
+                    && self.paws.queue.is_empty()
+                    && !self.pursuit.active()
+                    && !self.motion.frozen
+                    && !self.motion.resting()
+                    && self.motion.settled()
+                    && self.shake.center.is_none()
+                    && self.idle > 0.5
+                {
+                    self.motion.face_viewer(self.target(), self.params.scale());
+                }
                 if !self.pointer_mode
                     && self.paws.drag_origin.is_none()
                     && self.paws.queue.is_empty()

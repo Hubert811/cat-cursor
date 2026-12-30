@@ -93,18 +93,14 @@ impl PhysicsParams {
 // The ground origin lies between the paws. At 1x the projected head, ears
 // and mane rise well above that plane, particularly when looking north.
 const FACE_RESERVE: f32 = 62.;
-const POINTER_KEEP_DISTANCE: f32 = 24.;
-const POINTER_CAPSULE_SPAN: f32 = 58.;
-// Max rendered fur distance to the spine segment is ~107 px at 1x.
-const POINTER_CAPSULE_RADIUS: f32 = 122.;
 const HEAD_RISE: f32 = 54.;
 // Model units beyond the toe for the widest two-paw impact marks.
 const PAW_FLASH: f32 = 30.;
 
 impl FollowSettings {
-    fn clearance_for(self, scale: f32, keep_distance: f32) -> f32 {
-        if keep_distance > 0. {
-            keep_distance + (FACE_RESERVE * scale / MODEL_SCALE).max(PAW_REACH * scale)
+    fn clearance(self, scale: f32) -> f32 {
+        if self.keep_distance > 0. {
+            self.keep_distance + (FACE_RESERVE * scale / MODEL_SCALE).max(PAW_REACH * scale)
         } else {
             0.
         }
@@ -112,14 +108,13 @@ impl FollowSettings {
 
     /// The spring works on the floor. Convert the requested screen-space
     /// clearance along the current heading before steering or aiming a paw.
-    fn floor_reach_for(self, dir: Point, scale: f32, keep_distance: f32) -> f32 {
-        if keep_distance > 0. {
+    fn floor_reach(self, dir: Point, scale: f32) -> f32 {
+        if self.keep_distance > 0. {
             let screen = dir.screen(scale);
             let length = screen.len();
             let upward = (-screen.1 / length).max(0.);
-            let face =
-                self.clearance_for(scale, keep_distance) + upward * HEAD_RISE * scale / MODEL_SCALE;
-            let strike = keep_distance + (PAW_REACH + PAW_FLASH) * length;
+            let face = self.clearance(scale) + upward * HEAD_RISE * scale / MODEL_SCALE;
+            let strike = self.keep_distance + (PAW_REACH + PAW_FLASH) * length;
             face.max(strike) / length
         } else {
             PAW_REACH
@@ -174,8 +169,7 @@ impl Retreat {
             self.cursor + Point(self.side * (76. + FACE_RESERVE * size), -10. - 16. * size);
         if follow.keep_distance > 0. {
             let dx = (point.0 - self.cursor.0) * self.side;
-            point.0 = self.cursor.0
-                + self.side * dx.max(follow.clearance_for(scale, follow.keep_distance));
+            point.0 = self.cursor.0 + self.side * dx.max(follow.clearance(scale));
         }
         if follow.give_way_scale != 1. {
             point = self.from + (point - self.from) * follow.give_way_scale;
@@ -253,27 +247,10 @@ impl Motion {
         }
     }
 
-    fn keep_distance(&self) -> f32 {
-        if self.pointer_mode {
-            POINTER_KEEP_DISTANCE
-        } else {
-            self.follow.keep_distance
-        }
-    }
-
-    fn clearance(&self, scale: f32) -> f32 {
-        self.follow.clearance_for(scale, self.keep_distance())
-    }
-
-    fn floor_reach(&self, dir: Point, scale: f32) -> f32 {
-        self.follow
-            .floor_reach_for(dir, scale, self.keep_distance())
-    }
-
     pub fn anchor(&self, params: &PhysicsParams) -> Point {
         let (x, y) = params.anchor_offset;
         let offset = Point(x, y);
-        if self.keep_distance() == 0. {
+        if self.follow.keep_distance == 0. {
             return offset;
         }
         // An inward offset could put the dash target inside the exclusion
@@ -300,7 +277,7 @@ impl Motion {
                     + (rest.destination(scale, self.follow)
                         - rest.destination(self.scale, self.follow))
                         * rest.progress
-            } else if self.keep_distance() > 0. {
+            } else if self.follow.keep_distance > 0. {
                 self.pos + (self.reach(self.scale) - self.reach(scale))
             } else {
                 self.pos + self.reach(self.scale - scale)
@@ -311,87 +288,16 @@ impl Motion {
 
     fn reach(&self, scale: f32) -> Point {
         let dir = Point::heading(self.yaw);
-        (dir * self.floor_reach(dir, scale)).screen(scale)
-    }
-
-    fn keep_pointer_clear(&mut self, cursor: Point) {
-        let size = self.scale / MODEL_SCALE;
-        let radius = POINTER_CAPSULE_RADIUS * size;
-        let seg_dist = |pos: Point| {
-            let top = pos + Point(0., -POINTER_CAPSULE_SPAN * size);
-            let seg = top - pos;
-            let t = if seg.dot(seg) > 1e-8 {
-                ((cursor - pos).dot(seg) / seg.dot(seg)).clamp(0., 1.)
-            } else {
-                0.
-            };
-            (cursor - (pos + seg * t)).len()
-        };
-        let distance = seg_dist(self.pos);
-        if distance >= radius {
-            return;
-        }
-        let clamp_bounds = |p: Point| {
-            if let Some(b) = self.bounds {
-                let mx = (116. * size + 8.).min(b.0 * 0.5);
-                let top = (124. * size + 8.).min(b.1 * 0.5);
-                let bottom = (32. * size + 8.).min(b.1 * 0.5);
-                Point(p.0.clamp(mx, b.0 - mx), p.1.clamp(top, b.1 - bottom))
-            } else {
-                p
-            }
-        };
-        let push = (radius - distance).max(1.);
-        let escape = (radius - distance) * 0.5 + 4. * size;
-        let base = if let Some(b) = self.bounds {
-            let inward = Point(if cursor.0 < b.0 * 0.5 { 1. } else { -1. }, 0.);
-            let away = self.pos - cursor;
-            let away_n = away * (1. / away.len().max(1e-4));
-            if (away_n.0 * inward.0) < 0.25 {
-                inward
-            } else {
-                away_n
-            }
-        } else {
-            let away = self.pos - cursor;
-            away * (1. / away.len().max(1e-4))
-        };
-        let (bx, by) = (base.0, base.1);
-        let base_angle = by.atan2(bx);
-        let mut best_ok: Option<(f32, Point)> = None;
-        let mut best_any: Option<(f32, f32, Point)> = None;
-        for k in 0..32 {
-            let a = base_angle + (k as f32 * std::f32::consts::TAU) / 32.;
-            let (sin, cos) = a.sin_cos();
-            let dir = Point(cos, sin);
-            for len in [push, push + escape] {
-                let candidate = clamp_bounds(self.pos + dir * len);
-                let d = seg_dist(candidate);
-                let travel = (candidate - self.pos).len();
-                if d >= radius - 0.05 && best_ok.is_none_or(|(t, _)| travel < t) {
-                    best_ok = Some((travel, candidate));
-                }
-                if best_any.is_none_or(|(bd, bt, _)| {
-                    d > bd + 1e-3 || ((d - bd).abs() <= 1e-3 && travel < bt)
-                }) {
-                    best_any = Some((d, travel, candidate));
-                }
-            }
-        }
-        if let Some((_, p)) = best_ok {
-            self.pos = p;
-        } else if let Some((_, _, p)) = best_any {
-            self.pos = p;
-        }
+        (dir * self.follow.floor_reach(dir, scale)).screen(scale)
     }
 
     /// The guide may trail the real cursor, or a user offset may point
     /// inward. Enforce clearance before applying the physical step limit.
     fn keep_clear(&mut self, cursor: Point) {
-        let radius = self.clearance(self.scale);
-        if radius <= 0. {
+        if self.follow.keep_distance == 0. {
             return;
         }
+        let radius = self.follow.clearance(self.scale);
         // Check the closest point on the projected segment from paws to
         // head. This also covers an off-axis cursor during turns and retreat.
         let rise = HEAD_RISE * self.scale / MODEL_SCALE;
@@ -470,6 +376,26 @@ impl Motion {
             .max(self.movement.slow)
             .min(self.run_limit(params));
         Some((speed / radius).min(17.))
+    }
+
+    /// Circle the hotspot towards a readable front three-quarter view.
+    pub fn face_viewer(&mut self, target: Point, scale: f32) {
+        let facing = self.yaw - FRAC_PI_2;
+        let preferred = if (0.5..1.35).contains(&facing) {
+            self.yaw
+        } else {
+            let left = FRAC_PI_2 + 7. * PI / 20.;
+            let front = 3. * FRAC_PI_4;
+            if wrap(left - self.yaw).abs() < wrap(front - self.yaw).abs() {
+                left
+            } else {
+                front
+            }
+        };
+        let best = self.edge_heading(target, scale, preferred);
+        if wrap(best - self.yaw).abs() > 0.25 {
+            self.turn = Some((best, 95. / PAW_REACH));
+        }
     }
 
     pub fn roll_turn(&mut self) {
@@ -688,9 +614,7 @@ impl Motion {
                 self.follow_step(dt / steps as f32, params, goal, input_vel, turn_limit);
             }
         }
-        if !self.pointer_mode
-            && let Some(cursor) = cursor
-        {
+        if let Some(cursor) = cursor {
             self.keep_clear(cursor);
         }
         // This final screen-space bound also covers turning, drag, wheel,
@@ -710,11 +634,6 @@ impl Motion {
             // Leave one coordinate ULP for the rounded vector addition.
             let margin = self.pos.len().max(previous.len()) * f32::EPSILON;
             self.pos = previous + delta.limited((limit * dt - margin).max(0.));
-        }
-        if self.pointer_mode
-            && let Some(cursor) = cursor
-        {
-            self.keep_pointer_clear(cursor);
         }
         self.aim = target;
         self.velocity = (self.pos - previous) * (1. / dt);
@@ -828,7 +747,9 @@ impl Motion {
         if pace < 70. || self.hold > 0. || velocity.dot(error) > 0.3 * PAW_REACH * velocity.len() {
             self.reversing = false;
         }
+        let speed_scale = params.turn_speed.clamp(0.25, 5.0);
         if let Some((face, rate)) = self.turn {
+            let rate = rate * speed_scale;
             self.desired_yaw =
                 wrap(self.desired_yaw + wrap(face - self.desired_yaw).clamp(-rate * dt, rate * dt));
             if wrap(face - self.yaw).abs() < 0.03 {
@@ -855,11 +776,15 @@ impl Motion {
         let frequency = 21. * (params.spring_stiffness / 170.).sqrt();
         let damping = (params.spring_damping / 20.5).min(0.75 / (frequency * dt));
         let accel = frequency * (frequency * delta - 2. * damping * self.turn_speed);
-        let rate = turn_limit.unwrap_or(17.);
+        let rate = if self.turn.is_some() {
+            turn_limit.unwrap_or(17.) * speed_scale
+        } else {
+            turn_limit.unwrap_or(17.)
+        };
         self.turn_speed = (self.turn_speed + accel * dt).clamp(-rate, rate);
         self.yaw = wrap(self.yaw + self.turn_speed * dt);
         let dir = Point::heading(self.yaw);
-        let reach = self.floor_reach(dir, scale);
+        let reach = self.follow.floor_reach(dir, scale);
         let limit = self.run_limit(params);
         if let Some(speed) = &mut self.dash_speed {
             // Dash distance and available travel are both measured on screen.

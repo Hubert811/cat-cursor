@@ -90,6 +90,8 @@ pub struct CatSectionConfig {
     pub spring_damping: f32,
     pub sit_after_secs: f32,
     pub idle_sleep_secs: f32,
+    #[serde(default = "default_turn_speed")]
+    pub turn_speed: f32,
     pub follow: cat_core::FollowSettings,
 }
 
@@ -104,8 +106,21 @@ impl Default for CatSectionConfig {
             spring_damping: params.spring_damping,
             sit_after_secs: params.sit_after_secs,
             idle_sleep_secs: params.idle_sleep_secs,
+            turn_speed: default_turn_speed(),
             follow: Default::default(),
         }
+    }
+}
+
+fn default_turn_speed() -> f32 {
+    1.0
+}
+
+fn normalized_turn_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.5, 4.0)
+    } else {
+        default_turn_speed()
     }
 }
 
@@ -291,6 +306,17 @@ impl AppConfig {
         Self::persist(path, "display", "language", &value);
     }
 
+    pub fn set_turn_speed(&mut self, speed: f32, path: &mut Option<PathBuf>) -> f32 {
+        self.cat.turn_speed = normalized_turn_speed(speed);
+        Self::persist(
+            path,
+            "cat",
+            "turn_speed",
+            &format!("{:?}", self.cat.turn_speed),
+        );
+        self.cat.turn_speed
+    }
+
     pub fn set_cursor_mode(&mut self, mode: CursorMode, path: &mut Option<PathBuf>) {
         self.display.cursor_mode = mode;
         let value = toml_edit::value(match mode {
@@ -351,6 +377,7 @@ impl AppConfig {
             spring_damping: self.cat.spring_damping.clamp(4.0, 120.0),
             sit_after_secs: self.cat.sit_after_secs.max(0.4),
             idle_sleep_secs: self.cat.idle_sleep_secs.max(1.0),
+            turn_speed: normalized_turn_speed(self.cat.turn_speed),
             ..PhysicsParams::default()
         }
     }
@@ -777,6 +804,53 @@ mod tests {
             );
             assert!(encoded.get("language").is_none());
         }
+    }
+
+    #[test]
+    fn turn_speed_persists_into_inline_cat_table() {
+        for initial in [
+            "cat = { scale = 0.75 }\ndisplay = { cursor_mode = 'replace' }\n",
+            "cat = { scale = 0.75, turn_speed = 1.5 }\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            fs::write(&file, initial).unwrap();
+            let (mut config, mut path) = AppConfig::load(Some(&file));
+            config.set_turn_speed(3.0, &mut path);
+            let (reloaded, _) = AppConfig::load(Some(&file));
+            assert_eq!(reloaded.cat.turn_speed, 3.0);
+            assert_eq!(reloaded.cat.scale, 0.75);
+        }
+    }
+
+    #[test]
+    fn turn_speed_defaults_to_official_rate_and_persists_in_cat_section() {
+        let legacy: AppConfig = toml::from_str("[cat]\nscale = 1.5\n").unwrap();
+        assert_eq!(legacy.cat.turn_speed, 1.0);
+        assert_eq!(legacy.to_physics_params().turn_speed, 1.0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(
+            &file,
+            "[display]\nlanguage = 'zh-CN'\n[plugin]\nextra = 7\n",
+        )
+        .unwrap();
+        let (mut config, mut path) = AppConfig::load(Some(&file));
+
+        assert_eq!(config.set_turn_speed(2.5, &mut path), 2.5);
+        assert_eq!(config.set_turn_speed(99.0, &mut path), 4.0);
+        assert_eq!(config.set_turn_speed(0.1, &mut path), 0.5);
+        assert_eq!(config.set_turn_speed(f32::NAN, &mut path), 1.0);
+        assert_eq!(config.set_turn_speed(3.0, &mut path), 3.0);
+
+        let (reloaded, _) = AppConfig::load(Some(&file));
+        assert_eq!(reloaded.cat.turn_speed, 3.0);
+        assert_eq!(reloaded.to_physics_params().turn_speed, 3.0);
+        assert_eq!(reloaded.display.language, Language::Zh);
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("turn_speed = 3.0"), "{raw}");
+        assert!(raw.contains("extra = 7"), "{raw}");
     }
 
     #[test]

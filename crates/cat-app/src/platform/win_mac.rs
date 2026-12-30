@@ -231,6 +231,13 @@ impl WinMacApp {
                         tray.set_active_scale(active);
                     }
                 }
+                TrayCommand::SetTurnSpeed(speed) => {
+                    let active = self.config.set_turn_speed(speed, &mut self.config_path);
+                    self.world.params.turn_speed = active;
+                    if let Some(tray) = self.tray.as_ref() {
+                        tray.set_active_turn_speed(active);
+                    }
+                }
                 TrayCommand::SetDotMode(mode) => {
                     self.world.dot_mode = mode;
                     if let Some(tray) = self.tray.as_ref() {
@@ -316,6 +323,7 @@ impl WinMacApp {
             tray.set_active_coat(self.world.coat);
             tray.set_active_dot_mode(self.world.dot_mode);
             tray.set_active_language(self.config.display.language, self.world.params.cat_scale);
+            tray.set_active_turn_speed(self.world.params.turn_speed);
             tray.sync_skin(&self.config);
         }
         self.sync_pointer_mode();
