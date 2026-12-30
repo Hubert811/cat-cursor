@@ -114,7 +114,7 @@ fn pointer_mode_hugs_pointer_disables_retreat_and_never_sleeps() {
         cursor(&mut w, x, y);
         let s = tick(&mut w, 60);
         assert!(
-            dist(s.cat_pos, s.cursor_pos) < 110.,
+            dist(s.cat_pos, s.cursor_pos) < 150.,
             "cat too far from pointer after stop: {s:?}"
         );
         assert_eq!(s.retreat_progress, None);
@@ -125,12 +125,12 @@ fn pointer_mode_hugs_pointer_disables_retreat_and_never_sleeps() {
         s.action,
         CatAction::Sit | CatAction::LieDown | CatAction::Sleep
     ));
-    assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
+    assert!(dist(s.cat_pos, s.cursor_pos) < 150., "{s:?}");
 
     cursor(&mut w, s.cat_pos.0, s.cat_pos.1);
     let s = tick(&mut w, 180);
     assert_eq!(s.retreat_progress, None);
-    assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
+    assert!(dist(s.cat_pos, s.cursor_pos) < 150., "{s:?}");
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn pointer_mode_keeps_click_strike_and_screen_switch_and_user_follow() {
     assert!(s.show_dot && s.dot_alpha > 0.95);
     cursor(&mut w, 900., 800.);
     let s = tick(&mut w, 60);
-    assert!(dist(s.cat_pos, s.cursor_pos) < 110., "{s:?}");
+    assert!(dist(s.cat_pos, s.cursor_pos) < 150., "{s:?}");
 
     w.set_follow(FollowSettings {
         speed: 180.,

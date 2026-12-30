@@ -136,16 +136,16 @@ impl Default for SkinConfig {
 }
 
 const fn default_dot_radius() -> f32 {
-    4.0
+    5.0
 }
 const fn default_dot_stroke() -> f32 {
-    1.0
+    3.0
 }
 const fn default_dot_fill() -> [f32; 4] {
-    [1.0, 1.0, 1.0, 1.0]
+    [0.019607844, 0.019607844, 0.019607844, 1.0]
 }
 const fn default_dot_stroke_rgba() -> [f32; 4] {
-    [0.0, 0.0, 0.0, 1.0]
+    [1.0, 1.0, 1.0, 1.0]
 }
 fn default_preset() -> String {
     CatCoat::default().id().to_owned()
@@ -777,6 +777,17 @@ mod tests {
             );
             assert!(encoded.get("language").is_none());
         }
+    }
+
+    #[test]
+    fn dot_style_defaults_match_official_replacement_cursor() {
+        let cfg = DotConfig::default();
+        let style = AppConfig::default().to_dot_style();
+        assert_eq!(cfg.mode, DotMode::Off);
+        assert_eq!((style.radius, style.stroke_width), (5.0, 3.0));
+        assert!((style.fill_rgba[0] - 5.0 / 255.0).abs() < 1e-5);
+        assert_eq!(style.fill_rgba[3], 1.0);
+        assert_eq!(style.stroke_rgba, [1.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]
