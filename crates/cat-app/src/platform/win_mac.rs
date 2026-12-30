@@ -163,6 +163,7 @@ impl WinMacApp {
         let effects = PointerEffects::from_inputs(
             self.config.display.cursor_mode,
             self.world.show_cat,
+            self.world.dot_mode,
             self.cursor_guard.supported(),
         );
         self.world.set_pointer_mode(effects.mode_active);
@@ -235,6 +236,7 @@ impl WinMacApp {
                     if let Some(tray) = self.tray.as_ref() {
                         tray.set_active_dot_mode(mode);
                     }
+                    self.sync_pointer_mode();
                     info!(
                         ?mode,
                         "{}",

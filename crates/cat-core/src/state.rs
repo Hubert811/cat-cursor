@@ -164,11 +164,16 @@ pub struct PointerEffects {
 }
 
 impl PointerEffects {
-    pub fn from_inputs(mode: CursorMode, cat_visible: bool, platform_can_hide: bool) -> Self {
+    pub fn from_inputs(
+        mode: CursorMode,
+        cat_visible: bool,
+        dot_mode: DotMode,
+        platform_can_hide: bool,
+    ) -> Self {
         let mode_active = mode == CursorMode::Replace && cat_visible;
         Self {
             mode_active,
-            hide_system_cursor: mode_active && platform_can_hide,
+            hide_system_cursor: mode_active && dot_mode == DotMode::Always && platform_can_hide,
         }
     }
 }

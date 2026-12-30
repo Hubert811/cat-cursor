@@ -224,6 +224,9 @@ impl CatWorld {
     }
 
     pub fn set_pointer_mode(&mut self, active: bool) {
+        if active && self.dot_mode == DotMode::Always {
+            self.dot_alpha = 1.;
+        }
         if self.pointer_mode == active {
             return;
         }
@@ -285,6 +288,7 @@ impl CatWorld {
             coat: self.coat,
             show_cat: self.show_cat,
             dot_mode: self.dot_mode,
+            dot_alpha: self.dot_alpha,
             pointer_mode: self.pointer_mode,
             user_follow: self.user_follow,
             ..Self::new(self.params.clone())
@@ -1071,21 +1075,21 @@ impl CatWorld {
         } else {
             70.
         };
-        if self.pointer_mode {
+        if self.pointer_mode && self.dot_mode == DotMode::Always {
             self.dot_alpha = 1.;
-        } else {
-            let visible = match self.dot_mode {
-                DotMode::Off => false,
-                DotMode::Always => true,
-                DotMode::Smart => {
-                    !self.motion.resting() && self.motion.miss(self.target(), scale) > threshold
-                }
-            };
-            self.dot_alpha += (u8::from(visible) as f32 - self.dot_alpha)
-                * ease(dt, if visible { 0.10 } else { 0.06 });
-            if !visible && self.dot_alpha < 0.02 {
-                self.dot_alpha = 0.;
+            return;
+        }
+        let visible = match self.dot_mode {
+            DotMode::Off => false,
+            DotMode::Always => true,
+            DotMode::Smart => {
+                !self.motion.resting() && self.motion.miss(self.target(), scale) > threshold
             }
+        };
+        self.dot_alpha += (u8::from(visible) as f32 - self.dot_alpha)
+            * ease(dt, if visible { 0.10 } else { 0.06 });
+        if !visible && self.dot_alpha < 0.02 {
+            self.dot_alpha = 0.;
         }
     }
 
@@ -1126,20 +1130,18 @@ impl CatWorld {
             wake_from_lie_down: self.wake_from_lie_down,
             action_progress: self.progress,
             total_time: self.clock as f32,
-            dot_alpha: if self.pointer_mode {
+            dot_alpha: if self.pointer_mode && self.dot_mode == DotMode::Always {
                 1.
             } else {
                 self.dot_alpha
             },
-            dot_mode: if self.pointer_mode {
-                DotMode::Always
-            } else {
-                self.dot_mode
-            },
+            dot_mode: self.dot_mode,
             click_ripple: self.paws.ripples[0].map(|(pos, age, _)| (pos, age)),
             ripples: self.paws.ripples,
             show_cat: self.show_cat,
-            show_dot: self.pointer_mode || (self.dot_mode != DotMode::Off && self.dot_alpha > 0.01),
+            show_dot: self.dot_mode != DotMode::Off
+                && (self.dot_alpha > 0.01
+                    || (self.pointer_mode && self.dot_mode == DotMode::Always)),
             coat: self.coat,
         }
     }
