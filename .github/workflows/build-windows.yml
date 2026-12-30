@@ -1,0 +1,62 @@
+name: build-windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and upload to (e.g. v0.6.2)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate tag input
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: $TAG" >&2; exit 1; }
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Select stable Rust toolchain
+        shell: bash
+        run: rustup default stable
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked -p cat-app
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace --locked
+
+      - name: Package flat cat-cursor.exe zip
+        shell: bash
+        run: |
+          mkdir -p dist
+          ZIP="dist/cat-cursor-${TAG}-windows-x86_64.zip"
+          python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED); z.write('target/release/cat-cursor.exe', 'cat-cursor.exe'); z.close()" "$ZIP"
+          python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); assert z.namelist() == ['cat-cursor.exe'], z.namelist(); assert z.testzip() is None" "$ZIP"
+          sha256sum "$ZIP"
+
+      - name: Upload zip to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$TAG" "dist/cat-cursor-${TAG}-windows-x86_64.zip" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[] | select(.name | endswith("windows-x86_64.zip"))'
