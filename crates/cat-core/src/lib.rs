@@ -53,9 +53,16 @@ pub struct PhysicsParams {
     pub sit_after_secs: f32,
     /// 静止多少秒后趴下入睡
     pub idle_sleep_secs: f32,
+    /// 强制转身（静止后转向固定角度、滚轮翻转身位等）的速度倍率
+    #[serde(default = "default_turn_speed")]
+    pub turn_speed: f32,
 }
 
 fn default_scale() -> f32 {
+    1.0
+}
+
+fn default_turn_speed() -> f32 {
     1.0
 }
 
@@ -72,6 +79,7 @@ impl Default for PhysicsParams {
             run_speed_on: 185.0,
             sit_after_secs: 1.0,
             idle_sleep_secs: 2.2,
+            turn_speed: default_turn_speed(),
         }
     }
 }

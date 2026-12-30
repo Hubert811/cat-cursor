@@ -747,7 +747,9 @@ impl Motion {
         if pace < 70. || self.hold > 0. || velocity.dot(error) > 0.3 * PAW_REACH * velocity.len() {
             self.reversing = false;
         }
+        let speed_scale = params.turn_speed.clamp(0.25, 5.0);
         if let Some((face, rate)) = self.turn {
+            let rate = rate * speed_scale;
             self.desired_yaw =
                 wrap(self.desired_yaw + wrap(face - self.desired_yaw).clamp(-rate * dt, rate * dt));
             if wrap(face - self.yaw).abs() < 0.03 {
@@ -774,7 +776,11 @@ impl Motion {
         let frequency = 21. * (params.spring_stiffness / 170.).sqrt();
         let damping = (params.spring_damping / 20.5).min(0.75 / (frequency * dt));
         let accel = frequency * (frequency * delta - 2. * damping * self.turn_speed);
-        let rate = turn_limit.unwrap_or(17.);
+        let rate = if self.turn.is_some() {
+            turn_limit.unwrap_or(17.) * speed_scale
+        } else {
+            turn_limit.unwrap_or(17.)
+        };
         self.turn_speed = (self.turn_speed + accel * dt).clamp(-rate, rate);
         self.yaw = wrap(self.yaw + self.turn_speed * dt);
         let dir = Point::heading(self.yaw);

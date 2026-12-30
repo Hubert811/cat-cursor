@@ -310,3 +310,46 @@ fn pointer_mode_pointer_movement_prevents_and_cancels_fixed_angle_turn() {
     );
     assert_eq!(s.retreat_progress, None);
 }
+
+#[test]
+fn pointer_mode_turn_speed_scales_fixed_angle_turn_rate() {
+    let front = 3. * std::f32::consts::FRAC_PI_4;
+    let ticks_to_target = |speed: f32| {
+        let mut w = CatWorld::new(PhysicsParams {
+            turn_speed: speed,
+            ..PhysicsParams::default()
+        });
+        w.dot_mode = DotMode::Always;
+        w.set_pointer_mode(true);
+        w.switch_screen(1600., 1200., 800., 600.);
+        cursor(&mut w, 800., 600.);
+        tick(&mut w, 90);
+        let (cx, cy) = w.snapshot().cat_pos;
+        cursor(&mut w, cx + 150., cy);
+        tick(&mut w, 30); // cross 0.5s stillness threshold, turn just starts
+        for i in 1..=300 {
+            let s = tick(&mut w, 1);
+            if wrap_angle(front - s.yaw).abs() < 0.05 {
+                return (i, w);
+            }
+        }
+        panic!(
+            "speed {speed}: turn never reached target: {:?}",
+            w.snapshot()
+        );
+    };
+
+    let (base_ticks, base_world) = ticks_to_target(1.0);
+    let (fast_ticks, mut fast_world) = ticks_to_target(3.0);
+    assert!(
+        fast_ticks * 2 < base_ticks,
+        "3x turn speed should reach target in well under half the time: 1x={base_ticks}, 3x={fast_ticks}"
+    );
+    fast_world.params.turn_speed = 1.0;
+    fast_world.set_pointer_mode(false);
+    fast_world.set_pointer_mode(true);
+    assert_eq!(fast_world.params.turn_speed, 1.0);
+    let s = tick(&mut fast_world, 120);
+    assert!(wrap_angle(front - s.yaw).abs() < 0.08);
+    assert!(wrap_angle(front - base_world.snapshot().yaw).abs() < 0.08);
+}

@@ -797,6 +797,11 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     world.set_scale(active);
                     tray.set_active_scale(active);
                 }
+                TrayCommand::SetTurnSpeed(speed) => {
+                    let active = config.set_turn_speed(speed, &mut config_path);
+                    world.params.turn_speed = active;
+                    tray.set_active_turn_speed(active);
+                }
                 TrayCommand::SetDotMode(mode) => {
                     world.dot_mode = mode;
                     tray.set_active_dot_mode(mode);
@@ -846,6 +851,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     tray.set_active_coat(world.coat);
                     tray.set_active_dot_mode(world.dot_mode);
                     tray.set_active_language(config.display.language, world.params.cat_scale);
+                    tray.set_active_turn_speed(world.params.turn_speed);
                     tray.sync_skin(&config);
                 }
                 TrayCommand::Quit => app.exit = true,
