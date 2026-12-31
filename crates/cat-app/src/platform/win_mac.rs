@@ -239,6 +239,7 @@ impl WinMacApp {
                     }
                 }
                 TrayCommand::SetDotMode(mode) => {
+                    self.config.set_dot_mode(mode, &mut self.config_path);
                     self.world.dot_mode = mode;
                     if let Some(tray) = self.tray.as_ref() {
                         tray.set_active_dot_mode(mode);

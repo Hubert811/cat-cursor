@@ -438,3 +438,60 @@ fn pointer_mode_turn_speed_scales_fixed_angle_turn_rate() {
     assert!(wrap_angle(front - s.yaw).abs() < 0.08);
     assert!(wrap_angle(front - base_world.snapshot().yaw).abs() < 0.08);
 }
+
+#[test]
+fn pointer_mode_enabled_while_pursuing_still_rests_and_sleeps() {
+    for dot_mode in [DotMode::Off, DotMode::Smart, DotMode::Always] {
+        let mut w = CatWorld::new(PhysicsParams::default());
+        w.dot_mode = dot_mode;
+        cursor(&mut w, 400., 300.);
+        tick(&mut w, 120);
+
+        // Move cursor to tray area, then click the mode item while pursuit speed > 0.
+        for i in 0..24 {
+            cursor(&mut w, 400. + i as f32 * 18., 300. - i as f32 * 9.);
+            tick(&mut w, 1);
+        }
+        w.set_pointer_mode(true);
+        for i in 0..24 {
+            cursor(&mut w, 832. + i as f32 * 6., 84. + (i % 3) as f32 * 2.);
+            tick(&mut w, 1);
+        }
+        w.set_pointer_mode(false);
+        for i in 0..24 {
+            cursor(&mut w, 850. - i as f32 * 12., 90. + i as f32 * 8.);
+            tick(&mut w, 1);
+        }
+        w.set_pointer_mode(true);
+
+        let mut saw_sit = false;
+        let mut saw_lie = false;
+        let mut saw_sleep = false;
+        for frame in 0..600 {
+            // Changing dot settings mid-session must not disturb sleep progression.
+            if frame == 20 {
+                w.dot_mode = match dot_mode {
+                    DotMode::Off => DotMode::Always,
+                    _ => DotMode::Off,
+                };
+            }
+            let s = tick(&mut w, 1);
+            saw_sit |= s.action == CatAction::Sit;
+            saw_lie |= s.action == CatAction::LieDown;
+            if s.action == CatAction::Sleep {
+                saw_sleep = true;
+                break;
+            }
+        }
+        let s = w.snapshot();
+        assert!(
+            saw_sleep,
+            "dot_mode={dot_mode:?}: expected sleep within 10s of toggling pointer mode back on, got {:?} at {:?} idle_pos {:?}",
+            s.action, s.cat_pos, s.cursor_pos
+        );
+        assert!(
+            saw_sit && saw_lie,
+            "dot_mode={dot_mode:?}: saw_sit={saw_sit} saw_lie={saw_lie}"
+        );
+    }
+}
