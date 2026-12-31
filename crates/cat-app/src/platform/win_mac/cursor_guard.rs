@@ -49,6 +49,10 @@ pub struct SystemCursorGuard {
     hidden: bool,
     #[cfg(target_os = "macos")]
     next_watchdog: std::time::Instant,
+    #[cfg(target_os = "macos")]
+    restore_deadline: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    next_restore_attempt: std::time::Instant,
 }
 
 impl SystemCursorGuard {
@@ -57,6 +61,10 @@ impl SystemCursorGuard {
             hidden: false,
             #[cfg(target_os = "macos")]
             next_watchdog: std::time::Instant::now(),
+            #[cfg(target_os = "macos")]
+            restore_deadline: None,
+            #[cfg(target_os = "macos")]
+            next_restore_attempt: std::time::Instant::now(),
         }
     }
 
@@ -72,10 +80,14 @@ impl SystemCursorGuard {
     }
 
     pub fn apply(&mut self, hide: bool) {
-        if hide == self.hidden {
-            return;
-        }
         if hide {
+            #[cfg(target_os = "macos")]
+            {
+                self.restore_deadline = None;
+            }
+            if self.hidden {
+                return;
+            }
             #[cfg(target_os = "macos")]
             let ok = macos_cursor::hide();
             #[cfg(target_os = "windows")]
@@ -89,29 +101,55 @@ impl SystemCursorGuard {
                 }
             }
         } else {
-            self.restore();
+            if self.hidden {
+                self.restore();
+            }
         }
     }
 
     pub fn tick(&mut self) {
         #[cfg(target_os = "macos")]
-        if self.hidden {
+        {
             let now = std::time::Instant::now();
-            if now >= self.next_watchdog {
-                self.next_watchdog = now + std::time::Duration::from_millis(150);
-                macos_cursor::keep_hidden();
+            if self.hidden {
+                if now >= self.next_watchdog {
+                    self.next_watchdog = now + std::time::Duration::from_millis(150);
+                    macos_cursor::keep_hidden();
+                }
+            } else if let Some(deadline) = self.restore_deadline {
+                if now >= deadline {
+                    macos_cursor::show_step();
+                    macos_cursor::clear_background_prop();
+                    self.restore_deadline = None;
+                } else if now >= self.next_restore_attempt {
+                    self.next_restore_attempt = now + std::time::Duration::from_millis(100);
+                    if macos_cursor::is_visible() {
+                        macos_cursor::clear_background_prop();
+                        self.restore_deadline = None;
+                    } else {
+                        macos_cursor::show_step();
+                    }
+                }
             }
         }
     }
 
     pub fn restore(&mut self) {
         #[cfg(target_os = "macos")]
-        macos_cursor::show();
-        #[cfg(target_os = "windows")]
-        if self.hidden {
-            windows_restore_system_cursors();
+        {
+            self.hidden = false;
+            macos_cursor::show_step();
+            let now = std::time::Instant::now();
+            self.restore_deadline = Some(now + std::time::Duration::from_secs(3));
+            self.next_restore_attempt = now + std::time::Duration::from_millis(50);
         }
-        self.hidden = false;
+        #[cfg(target_os = "windows")]
+        {
+            if self.hidden {
+                windows_restore_system_cursors();
+            }
+            self.hidden = false;
+        }
     }
 }
 
@@ -217,6 +255,14 @@ mod macos_cursor {
         objc2_foundation::MainThreadMarker::new().is_some()
     }
 
+    pub fn is_visible() -> bool {
+        if !on_main_thread() {
+            return true;
+        }
+        let Some(api) = api() else { return true };
+        unsafe { (api.is_visible)() != 0 }
+    }
+
     pub fn hide() -> bool {
         if !on_main_thread() {
             return false;
@@ -229,6 +275,9 @@ mod macos_cursor {
                 api.key as *const c_void,
                 api.ktrue as *const c_void,
             );
+            if (api.is_visible)() == 0 {
+                return true;
+            }
             (api.hide)((api.main_display)()) == 0
         }
     }
@@ -245,7 +294,28 @@ mod macos_cursor {
         }
     }
 
-    pub fn show() {
+    pub fn show_step() {
+        if !on_main_thread() {
+            return;
+        }
+        let Some(api) = api() else { return };
+        unsafe {
+            // WindowServer ignores CGDisplayShowCursor from a background connection once
+            // SetsCursorInBackground is false; keep it true until is_visible() confirms.
+            (api.set_prop)(
+                api.cid,
+                api.cid,
+                api.key as *const c_void,
+                api.ktrue as *const c_void,
+            );
+            let display = (api.main_display)();
+            for _ in 0..8 {
+                (api.show)(display);
+            }
+        }
+    }
+
+    pub fn clear_background_prop() {
         if !on_main_thread() {
             return;
         }
@@ -257,12 +327,6 @@ mod macos_cursor {
                 api.key as *const c_void,
                 api.kfalse as *const c_void,
             );
-            let display = (api.main_display)();
-            let mut n = 0;
-            while (api.is_visible)() == 0 && n < 500 {
-                (api.show)(display);
-                n += 1;
-            }
         }
     }
 }

@@ -803,6 +803,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     tray.set_active_turn_speed(active);
                 }
                 TrayCommand::SetDotMode(mode) => {
+                    config.set_dot_mode(mode, &mut config_path);
                     world.dot_mode = mode;
                     tray.set_active_dot_mode(mode);
                     info!(

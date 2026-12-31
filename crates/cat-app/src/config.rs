@@ -327,6 +327,28 @@ impl AppConfig {
         Self::persist(path, "display", "cursor_mode", &value);
     }
 
+    pub fn set_dot_mode(&mut self, mode: DotMode, path: &mut Option<PathBuf>) {
+        self.dot.mode = mode;
+        self.display.show_dot = Some(mode == DotMode::Always);
+        let value = toml_edit::value(match mode {
+            DotMode::Off => "off",
+            DotMode::Smart => "smart",
+            DotMode::Always => "always",
+        })
+        .to_string();
+        Self::persist(path, "dot", "mode", &value);
+        Self::persist(
+            path,
+            "display",
+            "show_dot",
+            if mode == DotMode::Always {
+                "true"
+            } else {
+                "false"
+            },
+        );
+    }
+
     fn persist(path: &mut Option<PathBuf>, section: &str, key: &str, literal: &str) {
         let target = path
             .clone()
@@ -897,6 +919,29 @@ mod tests {
         reloaded.set_cursor_mode(CursorMode::Follow, &mut path2);
         let (again, _) = AppConfig::load(path2.as_deref());
         assert_eq!(again.display.cursor_mode, CursorMode::Follow);
+    }
+
+    #[test]
+    fn set_dot_mode_persists_and_overrides_legacy_show_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pet.toml");
+        fs::write(
+            &file,
+            "[display]\nshow_dot = true # legacy\n[plugin]\nextra = 'keep'\n",
+        )
+        .unwrap();
+        let (mut config, mut path) = AppConfig::load(Some(&file));
+        assert_eq!(config.resolved_dot_mode(), DotMode::Always);
+
+        for mode in [DotMode::Off, DotMode::Smart, DotMode::Always, DotMode::Off] {
+            config.set_dot_mode(mode, &mut path);
+            assert_eq!(config.resolved_dot_mode(), mode);
+            let (reloaded, _) = AppConfig::load(path.as_deref());
+            assert_eq!(reloaded.resolved_dot_mode(), mode);
+            assert_eq!(reloaded.dot.mode, mode);
+        }
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("extra = 'keep'"), "{raw}");
     }
 
     #[test]

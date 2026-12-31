@@ -238,7 +238,7 @@ impl CatWorld {
                 give_way_scale: 0.,
             }
             .normalized();
-            self.pursuit.direct(self.pointer.pos);
+            self.pursuit.reset(self.pointer.pos);
             self.dot_alpha = 1.;
             self.motion.frozen = false;
         } else {
@@ -945,7 +945,7 @@ impl CatWorld {
             self.emit(Event::Retreat);
         }
         let (guide, speed) = if self.pointer_mode {
-            self.pursuit.direct(self.pointer.pos);
+            self.pursuit.reset(self.pointer.pos);
             (self.pointer.pos, velocity)
         } else if self.motion.resting()
             || self.action.is_striking()
